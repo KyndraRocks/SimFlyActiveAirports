@@ -9093,7 +9093,7 @@ body.light-mode #simfly-clock { color: rgba(15,40,80,0.75); background: rgba(0,6
 <div id="iconLabelPopup"></div>
 
 <script>
-const APP_VERSION = '3.116.0';
+const APP_VERSION = '3.117.0';
 
 // ── Live Weather (CheckWX) ────────────────────────────────────────────────
 const WX_API_KEY        = 'dfa6b0d3f22843d18eb8772e81';
@@ -19433,6 +19433,7 @@ function _maCanForward() { return _paActive(); }
 
 const _PA_ERRORS = {
   'no-device':        'no phone is paired. Pair one under Live → Mobile Alerts.',
+  'alerts-off':       'alerts are turned off on your phone. Turn them on at the top of the SimFly Alerts page.',
   'undelivered':      'your phone could not be reached. Check it is online and notifications are allowed.',
   'rate-limited':     'too many alerts in a short time. Try again in a minute.',
   'relay-off':        'the phone alert service is switched off.',
@@ -19492,23 +19493,54 @@ function _paNextAlarmLabel(nx) {
   const wpLeg    = (nx.alarm.type === 'waypoint' && nx.location && nx.location.label) ? ' (' + nx.location.label + ')' : '';
   return userName ? (userName + ' (' + typeLbl + ')' + wpLeg) : (typeLbl + wpLeg);
 }
+// v3.117.0 - every value the phone page can show; the phone picks which. Only
+// known values are sent. Names and ranges must match TELEMETRY_NUM / _TEXT /
+// _BOOL in alert-relay/src/channel.js, which drops anything it does not list.
 function _paTelemetryPayload(ac) {
-  const fin = v => (v != null && isFinite(parseFloat(v))) ? parseFloat(v) : null;
-  let trkNm = null;
-  try {
+  const out = { trkNm: null, alt: null, eta: null };
+  const num = (k, v) => { if (v != null && v !== '' && isFinite(v)) out[k] = +v; };
+  const txt = (k, v) => { if (v) out[k] = String(v); };
+  const run = fn => { try { fn(); } catch (_) {} }; // one bad source must not cost the rest
+  const d = _liveAcLastData || {};
+  num('alt', ac.alt); num('altInd', ac.altInd); num('agl', ac.agl == null ? null : Math.max(0, ac.agl));
+  num('gs', ac.gs); num('ias', ac.ias); num('lat', ac.lat); num('lon', ac.lng); num('hdg', ac.hdg);
+  num('tas', d.tas); num('mach', d.mach); num('hdgMag', d.hdgMag); num('baro', d.baro); num('oatC', d.oatC);
+  num('windKts', d.windKts); num('windDir', d.windDir); num('fuelLb', d.fuelLb);
+  if (d.source === 'bridge') txt('acft', d.af);
+  if (ac.gnd === true || ac.gnd === false) out.gnd = ac.gnd;
+  run(() => num('vs', _afkDisplayVsFpm(ac)));
+  run(() => txt('phase', _afkPhase.get()));
+  run(() => { num('elapsedSec', _afkElapsedDisplaySec()); out.elapsedRun = _afkDemoElapsedSec() == null && _afkElapsedState === _AFK_ELAPSED_RUNNING; });
+  run(() => {
     const fp = (typeof _sbOfpLastData !== 'undefined') ? _sbOfpLastData : null;
-    if (fp && fp.destination && isFinite(parseFloat(fp.destination.pos_lat))) {
-      const t = _afkTrackMilesRemaining(ac, fp);
-      const d = _afkDistNm(ac.lat, ac.lng, parseFloat(fp.destination.pos_lat), parseFloat(fp.destination.pos_long));
-      trkNm = isFinite(t) ? t : (isFinite(d) ? d : null);
-    }
-  } catch (_) {}
-  let eta = null;
-  try {
+    if (!fp || !fp.destination || !isFinite(parseFloat(fp.destination.pos_lat))) return;
+    const nmTo = ap => _afkDistNm(ac.lat, ac.lng, parseFloat(ap.pos_lat), parseFloat(ap.pos_long));
+    txt('dest', fp.destination.icao_code);
+    num('distNm', nmTo(fp.destination));
+    const t = _afkTrackMilesRemaining(ac, fp);
+    num('trkNm', isFinite(t) ? t : out.distNm);
+    if (out.trkNm != null && ac.gs > 5) num('remSec', out.trkNm / ac.gs * 3600);
+    if (!fp.origin) return;
+    txt('dep', fp.origin.icao_code);
+    num('depNm', nmTo(fp.origin));
+    num('xtk', _afkCrossTrackNm(ac, fp));
+    const nx = _afkNextWptInfo(ac, fp);
+    if (nx) { txt('next', nx.ident); num('nextNm', nx.distNm); }
+    // Top of descent: the plan's first descent fix after cruise (SimBrief marks these DSC).
+    const fixes = [].concat((fp.navlog && fp.navlog.fix) || []);
+    const stage = f => String(f.stage || '').toLowerCase();
+    const crz = fixes.findIndex(f => /^(cruise|crz)$/.test(stage(f)));
+    const tod = crz < 0 ? null : fixes.slice(crz).find(f => /^(desc|dsc)/.test(stage(f)));
+    const td = tod && _afkTrackDistToPointNm(ac, fp, parseFloat(tod.pos_lat), parseFloat(tod.pos_long));
+    if (td && td.nm > 0) num('todNm', td.nm);
+  });
+  run(() => {
     const nx = _afkETA.next(ac);
-    if (nx && isFinite(nx.etaSec) && nx.etaSec >= 0 && nx.etaSec <= 86400) eta = { sec: Math.round(nx.etaSec), name: _paNextAlarmLabel(nx).slice(0, 60) };
-  } catch (_) {}
-  return { trkNm: trkNm, alt: fin(ac.alt), eta: eta };
+    if (nx && isFinite(nx.etaSec) && nx.etaSec >= 0 && nx.etaSec <= 86400) out.eta = { sec: Math.round(nx.etaSec), name: _paNextAlarmLabel(nx).slice(0, 60) };
+  });
+  run(() => { const nd = _afkETA.nextDistance(ac); if (nd) num('alertNm', nd.distNm); });
+  run(() => num('armed', _afkAlarms.armedCount()));
+  return out;
 }
 function _paTelemetryTick(ac) {
   if (!ac || _paTeleBusy || Date.now() < _paTeleNext || !_paActive()) return;
@@ -50918,7 +50950,11 @@ function rgSendToFlightPlanner() {
 
             <strong>How it reaches you.</strong> While the SimFly Alerts page is open on the phone, it sounds a loud alarm until you tap Stop (keep the phone&rsquo;s <em>media</em> volume up). When the page is closed or the phone is locked, you get a phone notification instead. Stopping the alarm on one device stops it on your other paired devices.<br/><br/>
 
-            <strong>Live flight readout</strong> (v3.116.0). While live tracking is on, the top of the SimFly Alerts page shows <strong>TRK MILES REM</strong>, <strong>ALERT ETA</strong> with the name of the next alert, and <strong>MSL ALTITUDE</strong> &mdash; the same figures as the data panel. The alert countdown runs every second on the phone and turns amber in the last minute. Figures refresh every 10 seconds while the page is open, also with this tab in the background; the panel greys out after a minute without an update and disappears after 15 minutes.<br/><br/>
+            <strong>Alert status and on/off.</strong> The top of the SimFly Alerts page says whether alerts are on, with <strong>Turn on alerts</strong> and <strong>Turn off alerts</strong> beside it. Turning them off stops both the alarm and notifications on that device only. Your other devices keep getting alerts, and the device list here marks it <em>ALERTS TURNED OFF</em>.<br/><br/>
+
+            <strong>Live flight readout</strong> (v3.116.0+). While live tracking is on, the page shows figures from your flight, starting with <strong>TRK MILES REM</strong>, <strong>ALERT ETA</strong> with the name of the next alert, and <strong>MSL ALTITUDE</strong>. Tap <strong>Customize</strong> to add, remove, reorder and resize fields: alerts, progress (time remaining, arrival time, next waypoint, top of descent), altitudes and speeds, aircraft state and fuel, wind and temperature, and clocks. Each device keeps its own layout. A field shows &mdash; when your live source or flight plan does not supply it; route figures need a SimBrief plan. Countdowns run every second on the phone and other figures refresh every 10 seconds while the page is open, also with this tab in the background. The panel greys out after a minute without an update and disappears after 15 minutes.<br/><br/>
+
+            <strong>Phone screen.</strong> <strong>Dark screen</strong> turns the phone page black, with your readout dimmed or nothing at all, while it keeps listening. Tap to bring it back; an alarm brings it back by itself. A web page cannot switch a phone&rsquo;s screen off, but on OLED phones black pixels are unlit. Turn off <strong>Keep the screen on</strong> to let the phone lock as usual; alerts then arrive as notifications.<br/><br/>
 
             <strong>Test before you trust it.</strong> <strong>▶ Test phone</strong> sends a test alert to every paired device and reports how each was reached &mdash; <em>alarm on the open page</em> or <em>notification</em>. If an alarm cannot reach any phone during a flight, a message on screen says so and why; the alarm itself still sounds here as normal.<br/><br/>
 
@@ -51032,8 +51068,23 @@ function rgSendToFlightPlanner() {
 
       <div class="release" data-tag="feature">
         <div class="release-header">
+          <span class="release-version">v3.117.0</span>
+          <span class="release-date">Dec 27, 2026 &middot; Current</span>
+          <span class="release-tag feature">Feature</span>
+        </div>
+        <div class="release-divider"></div>
+        <ul class="release-notes">
+          <li><strong>Choose what your phone shows.</strong> On the SimFly Alerts page, tap <strong>Customize</strong> to add, remove, reorder and resize the flight figures. There are now 39 to choose from, including time remaining, arrival time, next waypoint, distance and time to top of descent, altitudes, speeds, vertical speed, phase, fuel, wind and temperature. Each phone or tablet keeps its own layout. Some figures need a SimBrief plan or a live source that supplies them, and show a dash otherwise.</li>
+          <li><strong>Alert status and on/off at the top of the phone page.</strong> The first thing on the page is now whether alerts are on, with buttons to turn them on or off. Turning them off silences that device completely, notifications included, without unpairing it.</li>
+          <li><strong>Dark screen for the phone.</strong> A <strong>Dark screen</strong> button turns the phone page black while it keeps listening, with your readout dimmed or hidden. Tap to bring it back; an alarm brings it back by itself. You can also let the phone lock as usual and rely on notifications. A web page cannot switch the screen off itself.</li>
+          <li><strong>Active Airports tells you when a phone has alerts turned off.</strong> The device list in <strong>Live &rarr; Mobile Alerts</strong> marks it, and if every paired phone is off when an alarm trips, the on-screen message says so.</li>
+        </ul>
+      </div>
+
+      <div class="release" data-tag="feature">
+        <div class="release-header">
           <span class="release-version">v3.116.0</span>
-          <span class="release-date">Dec 26, 2026 &middot; Current</span>
+          <span class="release-date">Dec 26, 2026</span>
           <span class="release-tag feature">Feature</span>
         </div>
         <div class="release-divider"></div>
@@ -64392,7 +64443,7 @@ function rgSendToFlightPlanner() {
       const row = document.createElement('div'); row.className = 'pa-dev';
       const nm = document.createElement('span'); nm.className = 'pa-dev-name'; nm.textContent = d.name;
       const st = document.createElement('span'); st.className = 'pa-dev-state';
-      st.textContent = [d.open ? 'page open' : '', d.push ? 'notifications on' : 'no notifications'].filter(Boolean).join(' · ');
+      st.textContent = [d.off ? 'ALERTS TURNED OFF' : '', d.open ? 'page open' : '', d.off ? '' : d.push ? 'notifications on' : 'no notifications'].filter(Boolean).join(' · ');
       const rm = document.createElement('button'); rm.className = 'rg-btn'; rm.textContent = 'Remove';
       rm.title = 'Stop sending alerts to this device';
       rm.onclick = () => _paRemove(d.id, d.name);
