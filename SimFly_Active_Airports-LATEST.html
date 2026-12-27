@@ -9093,7 +9093,7 @@ body.light-mode #simfly-clock { color: rgba(15,40,80,0.75); background: rgba(0,6
 <div id="iconLabelPopup"></div>
 
 <script>
-const APP_VERSION = '3.113.0';
+const APP_VERSION = '3.114.0';
 
 // ── Live Weather (CheckWX) ────────────────────────────────────────────────
 const WX_API_KEY        = 'dfa6b0d3f22843d18eb8772e81';
@@ -19613,6 +19613,136 @@ function _maSend(message, opts) {
 }
 
 /* ===========================================================================
+   PHONE ALERTS  (v3.114.0, testers only)
+   ---------------------------------------------------------------------------
+   Sends alarms to the SimFly Alerts phone page through the SimFly alert relay
+   (source: alert-relay/ in the private simfly-apps repo). Planned to replace
+   every Mobile Alerts provider; for now it is hidden behind a tester switch:
+   open Active Airports with ?phone-alerts=on (or =off) in the address.
+   While a phone is paired, alerts go to the phone page instead of the provider.
+
+   Storage: 'aa_phone_alerts_v1' = { sendKey, paired }. The send key lets this
+   app send to your phones; the phones only ever hold a one-way hash of it.
+   =========================================================================== */
+const _PA_RELAY   = 'https://simfly-alerts-test.simfly-alert-relay.workers.dev';
+const _PA_LS_KEY  = 'aa_phone_alerts_v1';
+const _PA_BETA_LS = 'aa_phone_alerts_beta';
+const _PA_QR_SRC  = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js';
+const _PA_QR_SRI  = 'sha512-ZDSPMa/JM1D+7kdg2x3BsruQ6T/JpJo3jWDWkCZsP+5yVyp1KfESqLI+7RqB5k24F7p2cV7i2YHh/890y6P6Sw==';
+
+(function _paBetaFromUrl() {
+  try {
+    const v = new URLSearchParams(window.location.search).get('phone-alerts');
+    if (v === 'on') localStorage.setItem(_PA_BETA_LS, '1');
+    else if (v === 'off') localStorage.removeItem(_PA_BETA_LS);
+  } catch (_) {}
+})();
+function _paBeta() { try { return localStorage.getItem(_PA_BETA_LS) === '1'; } catch (_) { return false; } }
+function _paGet() {
+  try { const o = JSON.parse(localStorage.getItem(_PA_LS_KEY)); return (o && typeof o === 'object') ? o : null; } catch (_) { return null; }
+}
+function _paSet(o) { try { localStorage.setItem(_PA_LS_KEY, JSON.stringify(o)); } catch (_) {} }
+function _paSendKey() {
+  const cur = _paGet() || {};
+  if (/^[A-Za-z0-9_-]{43}$/.test(cur.sendKey || '')) return cur.sendKey;
+  let bin = '';
+  crypto.getRandomValues(new Uint8Array(32)).forEach(b => { bin += String.fromCharCode(b); });
+  cur.sendKey = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  cur.paired = false;
+  _paSet(cur);
+  return cur.sendKey;
+}
+// True when alerts should go to the phone page rather than a provider.
+function _paActive() { const c = _paGet(); return _paBeta() && !!(c && c.paired && c.sendKey); }
+function _paSetPaired(on) { const c = _paGet() || {}; if (!!c.paired === !!on) return; c.paired = !!on; _paSet(c); _maUpdateMenuBadge(); if (typeof _afkRenderAlarmList === 'function') _afkRenderAlarmList(); }
+// Gate for every "forward to phone" control: a provider OR a paired phone.
+function _maCanForward() { return _maIsConfigured() || _paActive(); }
+
+const _PA_ERRORS = {
+  'no-device':        'no phone is paired. Pair one under Live → Mobile Alerts.',
+  'undelivered':      'your phone could not be reached. Check it is online and notifications are allowed.',
+  'rate-limited':     'too many alerts in a short time. Try again in a minute.',
+  'relay-off':        'the phone alert service is switched off.',
+};
+async function _paApi(method, path, body) {
+  let r;
+  try {
+    r = await fetch(_PA_RELAY + path, {
+      method,
+      headers: { 'Authorization': 'Bearer ' + _paSendKey(), 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (_) { throw new Error('cannot reach the phone alert service. Check your internet connection.'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok && !(j && Array.isArray(j.devices))) throw new Error(_PA_ERRORS[j.error] || ('phone alert service error (HTTP ' + r.status + ')'));
+  return j;
+}
+// -> resolves with the relay's reply; rejects (with a plain-English reason)
+//    when no phone was reached, so callers can warn the pilot.
+function _paSend(alert) {
+  return _paApi('POST', '/api/send', alert).then(j => {
+    if (!j.ok) throw new Error(_PA_ERRORS[j.error] || 'your phone could not be reached.');
+    return j;
+  });
+}
+
+// ---- What the phone shows ---------------------------------------------------
+// headline = the alarm's phone message, else its name, else its type;
+// trigger  = what fired it; detail = where the aircraft was at the time.
+function _paFlightDetail() {
+  let t = null;
+  try { t = _afkHistorySnapshotTelemetry(); } catch (_) {}
+  if (!t) return '';
+  const parts = [];
+  if (t.alt != null && t.alt > 0) parts.push(t.alt >= 18000 ? 'FL' + Math.round(t.alt / 100) : (Math.round(t.alt / 10) * 10).toLocaleString() + ' ft');
+  let dest = '';
+  try { dest = (_sbOfpLastData && _sbOfpLastData.destination && _sbOfpLastData.destination.icao_code) || ''; } catch (_) {}
+  const nm = t.trkMilesRemNm != null ? t.trkMilesRemNm : t.distToDestNm;
+  if (nm != null) parts.push(Math.round(nm) + ' nm to ' + (dest || 'destination'));
+  if (t.remainingSec != null) {
+    const min = Math.max(1, Math.round(t.remainingSec / 60));
+    parts.push((min >= 60 ? Math.floor(min / 60) + ' h ' + (min % 60) + ' min' : min + ' min') + ' remaining');
+  }
+  return parts.join(' · ');
+}
+function _paAlarmTrigger(a) {
+  if (a.type === 'timer') {
+    const ms = a.state && a.state.targetMs;
+    return ms ? 'Timer set for ' + new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'Timer';
+  }
+  let d = '';
+  try { d = _afkAlarmShortDescription(a, false).replace(/<[^>]+>/g, '').replace(/\s*·\s*trips in .*$/, '').trim(); } catch (_) {}
+  return d;
+}
+function _paAlarmAlert(a) {
+  const type  = _afkAlarmTypeLabel(a.type);
+  const name  = (a.params && a.params.label) ? String(a.params.label).trim() : '';
+  const own   = (a.phoneMsg ? String(a.phoneMsg).trim() : '') || name;
+  const what  = _paAlarmTrigger(a);
+  return {
+    headline: own || type,
+    trigger:  own ? (what ? type + ' - ' + what : type) : what,
+    detail:   _paFlightDetail(),
+  };
+}
+function _paGroupAlert(groupTitle, modeLabel, members) {
+  const own = members.map(m => m.phoneMsg && String(m.phoneMsg).trim()).find(Boolean);
+  return {
+    headline: own || groupTitle,
+    trigger:  'Alarm group (' + modeLabel + '): ' + members.length + ' alarm' + (members.length === 1 ? '' : 's'),
+    detail:   _paFlightDetail(),
+    members:  members.map(m => {
+      const name = (m.params && m.params.label) ? String(m.params.label).trim() : '';
+      return (name ? name + ': ' : '') + _afkAlarmTypeLabel(m.type);
+    }),
+  };
+}
+// One call for the trip hook: the phone page when paired, else the provider.
+function _maForward(providerMsg, opts, phoneAlert) {
+  return _paActive() ? _paSend(phoneAlert) : _maSend(providerMsg, opts);
+}
+
+/* ===========================================================================
    AFK Alerts + Aircraft Data Panel  (v2.69.0)
    ---------------------------------------------------------------------------
    Self-contained module. Public entry points (called from HTML / other code):
@@ -20720,7 +20850,7 @@ function _afkSeedModalDuration(which) {
 function _afkSeedModalMobile(which) {
   const row = document.getElementById('afk' + which + 'MobileRow');
   const cb  = document.getElementById('afk' + which + 'Mobile');
-  const on  = (typeof _maIsConfigured === 'function' && _maIsConfigured());
+  const on  = (typeof _maCanForward === 'function' && _maCanForward());
   if (row) row.style.display = on ? '' : 'none';
   if (cb)  cb.checked = false;
 }
@@ -24570,7 +24700,7 @@ function _afkOnTripped(newTrips) {
     // one logical event. Now: group members coalesce into ONE composite
     // push naming the group + member roster; standalone alarms still
     // push individually as before.
-    if (typeof _maIsConfigured === 'function' && _maIsConfigured()) {
+    if (typeof _maCanForward === 'function' && _maCanForward()) {
       // Split newTrips into (a) per-group buckets for non-cascade groups
       // whose group fired this tick, and (b) loose alarms (no group, OR
       // member of a cascade group — cascade members trip individually
@@ -24593,7 +24723,7 @@ function _afkOnTripped(newTrips) {
         const msg = '🔔 ' + typeLabel + (detail ? ' — ' + detail : '') + ' tripped.';
         // v2.88.0 — pass typeLabel as alertType so providers with a title
         // field (ntfy, Pushover) surface it as "Title — AlertType".
-        _maSend(msg, { alertType: typeLabel }).catch(e => {
+        _maForward(msg, { alertType: typeLabel }, _paAlarmAlert(a)).catch(e => {
           _aaRtToast('📱 Mobile alert failed (' + typeLabel + '): ' + (e && e.message ? e.message : 'send error'), 'warn');
         });
       });
@@ -24614,7 +24744,7 @@ function _afkOnTripped(newTrips) {
                     members.length + ' alert' + (members.length === 1 ? '' : 's') + ' tripped.';
         // alertType title = group name OR "Alert group" so the phone
         // surfaces it cleanly. Single composite push, not N.
-        _maSend(msg, { alertType: groupTitle }).catch(e => {
+        _maForward(msg, { alertType: groupTitle }, _paGroupAlert(groupTitle, modeLabel, members)).catch(e => {
           _aaRtToast('📱 Mobile alert failed (' + groupTitle + '): ' + (e && e.message ? e.message : 'send error'), 'warn');
         });
       });
@@ -25265,7 +25395,7 @@ function _afkUpdateBadge() {
 function _maUpdateMenuBadge() {
   const badge = document.getElementById('maMenuBadge');
   if (!badge) return;
-  const configured = (typeof _maIsConfigured === 'function') && _maIsConfigured();
+  const configured = (typeof _maCanForward === 'function') && _maCanForward();
   const n = configured
     ? _afkAlarms.list().filter(a => a.enabled && a.mobileAlert).length
     : 0;
@@ -26848,7 +26978,7 @@ function _afkRenderEditor(a) {
   // provider, this row disappears on the next render and the on-trip hook
   // short-circuits, so no need to also clear a.mobileAlert.
   let mobileRow = '';
-  if (typeof _maIsConfigured === 'function' && _maIsConfigured()) {
+  if (typeof _maCanForward === 'function' && _maCanForward()) {
     const checked = a.mobileAlert ? ' checked' : '';
     mobileRow =
       '<div class="afk-edit-row">' +
@@ -26858,10 +26988,22 @@ function _afkRenderEditor(a) {
         '</label>' +
         '<span style="color:var(--muted);font-family:Rajdhani,sans-serif;font-size:0.88rem;">Forward to phone when tripped</span>' +
       '</div>';
+    // v3.114.0 — optional words shown in large type on the phone page.
+    if (typeof _paActive === 'function' && _paActive()) {
+      mobileRow +=
+        '<div class="afk-edit-row">' +
+          '<span class="afk-edit-label">Phone message</span>' +
+          '<input type="text" class="afk-input" style="flex:1;min-width:12rem;" maxlength="100" placeholder="Optional, e.g. Wake up, start the descent!"' +
+            ' value="' + _aaEsc(a.phoneMsg || '') + '" title="Shown in large type on your phone when this alarm trips. Leave blank to use the alarm\'s name or type. What triggered it is always shown too."' +
+            ' onclick="event.stopPropagation()" onkeydown="event.stopPropagation()" oninput="_afkSetAlarmPhoneMsg(' + a.id + ', this.value)">' +
+        '</div>';
+    }
   }
   return '<div class="afk-card-editor">' + body + soundRow + durationRow + mobileRow + '</div>';
 }
 
+// v3.114.0 — saved as typed; no re-render, so the box never moves under the caret.
+function _afkSetAlarmPhoneMsg(id, v) { _afkAlarms.update(id, { phoneMsg: String(v || '').slice(0, 100) }); }
 function _afkSetAlarmMobileAlert(id, on) { _afkAlarms.update(id, { mobileAlert: !!on }); _maUpdateMenuBadge(); }
 
 function _afkToggleAlarm(id, on) {
@@ -33049,6 +33191,7 @@ const _MSF_ALERTS_KEYS = [
   'simfly_aa_afk_collapsed_cards',
   'simfly_aa_afk_alert_history',
   'aa_mobile_alerts_v1',
+  'aa_phone_alerts_v1',
 ];
 const _MSF_SCENERY_KEYS = [ 'simfly_aa_scenery_library' ];
 const _MSF_ALERTS_SET   = new Set(_MSF_ALERTS_KEYS);
@@ -33061,6 +33204,7 @@ const _MSF_FEATURE_LABELS = {
   'simfly_aa_afk_collapsed_cards': 'Collapsed alarm cards',
   'simfly_aa_afk_alert_history':   'Alert history',
   'aa_mobile_alerts_v1':           'Mobile Alerts settings',
+  'aa_phone_alerts_v1':            'Phone pairing (phone page)',
   'simfly_aa_scenery_library':     'Scenery Library entries',
 };
 
@@ -33068,6 +33212,7 @@ const _MSF_FEATURE_LABELS = {
 // _MSF_GROUP_ORDER. Any non-excluded key NOT found here is still saved/loaded;
 // it just shows under "Other settings" with its raw key as the label.
 const _MSF_SETTINGS_REGISTRY = {
+  'aa_phone_alerts_beta':          { label: 'Phone page alerts (tester switch)', group: 'Alert defaults & settings' },
   // v3.97.0 - which clock the arrival time beside a flight-time estimate uses.
   'simfly_aa_time_mode':              { label:'Arrival time clock (mine / departure / arrival)', group:'Aircraft & calibration' },
   // Appearance
@@ -51117,8 +51262,23 @@ function rgSendToFlightPlanner() {
 
       <div class="release" data-tag="feature">
         <div class="release-header">
+          <span class="release-version">v3.114.0</span>
+          <span class="release-date">Dec 26, 2026 &middot; Current</span>
+          <span class="release-tag feature">Feature</span>
+        </div>
+        <div class="release-divider"></div>
+        <ul class="release-notes">
+          <li><strong>Phone alerts through the new SimFly Alerts page (testers only).</strong> ntfy.sh no longer accepts alerts sent from web pages, so phone alerts are moving to a page of our own. In <strong>Live &rarr; Mobile Alerts</strong>, testers can click <strong>Pair phone</strong> and scan the QR code. Alarms then go to the phone page, which sounds a loud alarm while it is open and sends a phone notification when it is closed or the phone is locked. Paired devices are listed with a Remove button, and <strong>&#9654; Test phone</strong> reports how each device was reached. Not yet switched on for everyone; the existing providers are unchanged.</li>
+          <li><strong>Your own words on the phone.</strong> With a phone paired, each alarm card gets a <strong>Phone message</strong> box. Whatever you type there is shown in large type on the phone when that alarm trips. Left blank, the phone shows the alarm&rsquo;s name or type.</li>
+          <li><strong>Phone alerts say what happened and where you are.</strong> Every phone alert names what triggered it, and adds your altitude, the distance and time left to your destination when live tracking and a SimBrief plan are available. Alarm group alerts list the alarms in the group.</li>
+          <li><strong>A warning when your phone was not reached.</strong> If an alarm could not reach any paired phone, a message on screen says so and why, rather than failing silently.</li>
+        </ul>
+      </div>
+
+      <div class="release" data-tag="feature">
+        <div class="release-header">
           <span class="release-version">v3.113.0</span>
-          <span class="release-date">Nov 27, 2026 &middot; Current</span>
+          <span class="release-date">Nov 27, 2026</span>
           <span class="release-tag feature">Feature</span>
         </div>
         <div class="release-divider"></div>
@@ -64337,6 +64497,28 @@ function rgSendToFlightPlanner() {
   .ma-status.ok   { color:#5ad27a; }
   .ma-status.err  { color:#ff8090; }
   .ma-status.info { color:var(--muted); }
+  /* v3.114.0 — phone page pairing. Fixed sizes, so nothing below moves as the QR code or device list fills in. */
+  .pa-section { border:1px solid var(--accent); border-radius:8px; padding:0.7rem 0.8rem; margin-bottom:1rem; background:rgba(0,200,255,0.05); }
+  .pa-title { font-family:'Orbitron',sans-serif; font-size:0.9rem; letter-spacing:0.04em; color:var(--accent); }
+  .pa-beta { font-family:'Rajdhani',sans-serif; font-size:0.75rem; padding:0 0.45rem; margin-left:0.4rem; border:1px solid var(--accent); border-radius:99px; vertical-align:middle; }
+  .pa-intro { color:var(--muted); font-size:0.92rem; line-height:1.4; margin:0.35rem 0 0.6rem; }
+  .pa-grid { display:flex; gap:0.9rem; align-items:flex-start; }
+  .pa-qr { flex:0 0 168px; width:168px; height:168px; display:flex; align-items:center; justify-content:center; text-align:center; font-size:0.85rem; color:var(--muted); border:1px dashed var(--line, rgba(255,255,255,0.2)); border-radius:6px; padding:0.4rem; box-sizing:border-box; }
+  .pa-qr.has-code { background:#fff; border:0; padding:0; }
+  .pa-qr svg { width:100%; height:100%; display:block; }
+  .pa-side { flex:1; min-width:0; }
+  .pa-code { height:3.9em; font-size:0.9rem; line-height:1.3; color:var(--muted); overflow:hidden; overflow-wrap:anywhere; }
+  .pa-code b { font-family:'Consolas','Menlo',monospace; color:var(--text, #f0f4fa); letter-spacing:0.08em; }
+  .pa-devices-head { font-size:0.85rem; color:var(--muted); margin-top:0.2rem; }
+  .pa-devices { height:88px; overflow-y:auto; font-size:0.92rem; }
+  .pa-dev { display:flex; align-items:center; gap:0.5rem; padding:0.2rem 0; border-bottom:1px solid rgba(255,255,255,0.08); }
+  .pa-dev-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pa-dev-state { color:var(--muted); font-size:0.82rem; white-space:nowrap; }
+  .pa-dev button { padding:0.05rem 0.5rem; font-size:0.8rem; }
+  .pa-actions { display:flex; align-items:center; gap:0.5rem; margin-top:0.6rem; }
+  .pa-actions .ma-status { flex:1; min-width:0; height:2.6em; line-height:1.3; overflow:hidden; display:flex; align-items:center; }
+  #maProviderWrap.pa-off { opacity:0.45; }
+  body.light-mode .pa-code b { color:#1a1f2e; }
   body.light-mode .ma-blurb { background:rgba(0,150,200,0.07); border-color:rgba(0,150,200,0.45); }
   :root{--aa-new-color:#d400aa;--aa-new-bg:rgba(212,0,170,0.18);--aa-new-ring-bg:rgba(212,0,170,.15);--aa-new-pulse-dur:6s}
   @keyframes aa-pulse{0%{transform:scale(1);opacity:1}70%{opacity:.6}100%{transform:scale(2.1);opacity:0}}
@@ -64357,12 +64539,31 @@ function rgSendToFlightPlanner() {
       <div class="ma-intro">
         Send a notification to your phone whenever an alarm trips. Pick a provider, fill in the fields, then enable the <strong>Mobile alert</strong> toggle on each alarm card you want to forward. The alarm sound and on-screen overlay still work as normal &mdash; this just adds a phone buzz on top.
       </div>
+      <div id="paSection" class="pa-section" hidden>
+        <div class="pa-title">Phone page <span class="pa-beta">testers</span></div>
+        <div class="pa-intro">Pair a phone and alerts go to the SimFly Alerts page on it, with a loud alarm and a notification, instead of the provider below. Use Chrome on Android.</div>
+        <div class="pa-grid">
+          <div id="paQr" class="pa-qr"><span>Click <b>Pair phone</b> to show a QR code.</span></div>
+          <div class="pa-side">
+            <div id="paCode" class="pa-code" aria-live="polite"></div>
+            <div class="pa-devices-head">Paired devices</div>
+            <div id="paDevices" class="pa-devices"></div>
+          </div>
+        </div>
+        <div class="pa-actions">
+          <button class="rg-btn" onclick="_paPairStart()" title="Show a QR code to scan with your phone's camera">Pair phone</button>
+          <button class="rg-btn" onclick="_paTest()" title="Send a test alert to every paired device">▶ Test phone</button>
+          <span id="paStatus" class="ma-status info"></span>
+        </div>
+      </div>
+      <div id="maProviderWrap">
       <div class="ma-row">
         <span class="ma-label">Provider</span>
         <select id="maProviderSelect" class="ma-select" onchange="_maOnProviderChange()"></select>
       </div>
       <div id="maBlurb" class="ma-blurb"></div>
       <div id="maFields"></div>
+      </div>
     </div>
     <div class="afk-modal-footer">
       <span id="maStatus" class="ma-status info"></span>
@@ -64391,11 +64592,105 @@ function rgSendToFlightPlanner() {
     }).join('');
     _maRenderProviderUI();
     _maStatusInfo('');
+    _paOpenSection();
     document.getElementById('maModal').classList.add('open');
   }
   function _maCloseModal() {
     document.getElementById('maModal').classList.remove('open');
     _maDraft = null;
+    _paStopWatch();
+  }
+
+  // ---- Phone page pairing (v3.114.0, testers only) ----
+  let _paWatch = null, _paKnown = 0;
+  function _paStatus(t, kind) { const s = document.getElementById('paStatus'); s.className = 'ma-status ' + (kind || 'info'); s.textContent = t; }
+  function _paOpenSection() {
+    const on = _paBeta();
+    document.getElementById('paSection').hidden = !on;
+    if (!on) { document.getElementById('maProviderWrap').classList.remove('pa-off'); return; }
+    document.getElementById('paQr').className = 'pa-qr';
+    document.getElementById('paQr').innerHTML = '<span>Click <b>Pair phone</b> to show a QR code.</span>';
+    document.getElementById('paCode').textContent = '';
+    _paStatus('');
+    _paRefreshDevices();
+  }
+  async function _paRefreshDevices() {
+    const box = document.getElementById('paDevices');
+    let list;
+    try { list = (await _paApi('GET', '/api/devices')).devices || []; }
+    catch (e) { box.textContent = 'Could not load: ' + e.message; return null; }
+    _paSetPaired(list.length > 0);
+    document.getElementById('maProviderWrap').classList.toggle('pa-off', list.length > 0);
+    box.textContent = '';
+    if (!list.length) { box.innerHTML = '<span style="color:var(--muted);">None yet.</span>'; return list; }
+    list.forEach(d => {
+      const row = document.createElement('div'); row.className = 'pa-dev';
+      const nm = document.createElement('span'); nm.className = 'pa-dev-name'; nm.textContent = d.name;
+      const st = document.createElement('span'); st.className = 'pa-dev-state';
+      st.textContent = [d.open ? 'page open' : '', d.push ? 'notifications on' : 'no notifications'].filter(Boolean).join(' · ');
+      const rm = document.createElement('button'); rm.className = 'rg-btn'; rm.textContent = 'Remove';
+      rm.title = 'Stop sending alerts to this device';
+      rm.onclick = () => _paRemove(d.id, d.name);
+      row.append(nm, st, rm); box.append(row);
+    });
+    return list;
+  }
+  function _paLoadQr() {
+    if (window.qrcode) return Promise.resolve();
+    return new Promise((ok, no) => {
+      const s = document.createElement('script');
+      s.src = _PA_QR_SRC; s.integrity = _PA_QR_SRI; s.crossOrigin = 'anonymous';
+      s.onload = ok; s.onerror = () => no(new Error('could not load the QR code drawer.'));
+      document.head.appendChild(s);
+    });
+  }
+  async function _paPairStart() {
+    _paStatus('Getting a pairing code…');
+    try {
+      const [j] = await Promise.all([_paApi('POST', '/api/pair-code'), _paLoadQr()]);
+      const q = qrcode(0, 'M'); q.addData(j.link); q.make();
+      const box = document.getElementById('paQr');
+      box.className = 'pa-qr has-code';
+      box.innerHTML = q.createSvgTag({ cellSize: 4, margin: 3, scalable: true });
+      const code = document.getElementById('paCode');
+      code.textContent = '';
+      code.append('No camera? Type ');
+      const b = document.createElement('b'); b.textContent = j.code;
+      code.append(b, ' within 10 minutes at ' + _PA_RELAY.replace(/^https:\/\//, ''));
+      _paStatus('Scan with your phone\'s camera, then tap Turn on alerts.');
+      _paStartWatch();
+    } catch (e) { _paStatus('✗ Could not start pairing: ' + e.message, 'err'); }
+  }
+  // Watch for the phone to appear, so the pilot sees it pair without clicking.
+  async function _paStartWatch() {
+    _paStopWatch();
+    const list = await _paRefreshDevices();
+    _paKnown = list ? list.length : 0;
+    const until = Date.now() + 10 * 60000;
+    _paWatch = setInterval(async () => {
+      if (Date.now() > until) return _paStopWatch();
+      const l = await _paRefreshDevices();
+      if (l && l.length > _paKnown) {
+        _paKnown = l.length;
+        _paStatus('✓ Paired: ' + l[0].name + '. Use ▶ Test phone to try it.', 'ok');
+      }
+    }, 3000);
+  }
+  function _paStopWatch() { if (_paWatch) { clearInterval(_paWatch); _paWatch = null; } }
+  async function _paRemove(id, name) {
+    if (!confirm('Stop sending alerts to "' + name + '"?')) return;
+    try { await _paApi('DELETE', '/api/devices/' + encodeURIComponent(id)); _paStatus('Removed ' + name + '.'); }
+    catch (e) { _paStatus('✗ ' + e.message, 'err'); }
+    _paRefreshDevices();
+  }
+  async function _paTest() {
+    _paStatus('Sending test…');
+    try {
+      const j = await _paSend({ headline: 'Test alert from Active Airports', trigger: 'Mobile Alerts test', detail: _paFlightDetail(), test: true });
+      const how = { page: 'alarm on the open page', push: 'notification', retrying: 'retrying', failed: 'not reached' };
+      _paStatus('✓ ' + j.devices.map(d => d.name + ': ' + (how[d.via] || d.via)).join(' · '), 'ok');
+    } catch (e) { _paStatus('✗ Not delivered: ' + e.message, 'err'); }
+    _paRefreshDevices();
   }
   function _maOnProviderChange() {
     if (!_maDraft) return;
