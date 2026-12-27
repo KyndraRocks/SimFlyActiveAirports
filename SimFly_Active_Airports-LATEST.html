@@ -9093,7 +9093,7 @@ body.light-mode #simfly-clock { color: rgba(15,40,80,0.75); background: rgba(0,6
 <div id="iconLabelPopup"></div>
 
 <script>
-const APP_VERSION = '3.114.0';
+const APP_VERSION = '3.115.0';
 
 // ── Live Weather (CheckWX) ────────────────────────────────────────────────
 const WX_API_KEY        = 'dfa6b0d3f22843d18eb8772e81';
@@ -19354,214 +19354,39 @@ function _demoToSbOfpShape(raw) {
 }
 
 /* ===========================================================================
-   Mobile Alerts  (v2.85.0)
+   Mobile Alerts  (v2.85.0; providers removed v3.115.0)
    ---------------------------------------------------------------------------
-   User-configurable push-to-phone for the AFK Alerts system. The user picks
-   ONE provider preset, fills in the fields it needs, and from then on every
-   alarm card gains a "Mobile alert" toggle. When an alarm with that toggle
-   on trips, _afkOnTripped fires an HTTP POST to the provider — phone buzzes.
-
-   Six provider presets: ntfy.sh, Pushover, Discord webhook, Telegram bot,
-   Slack webhook, and a Custom preset for any "POST a body to a URL" service.
-
-   Each provider exposes:
-     id      — stable storage key
-     label   — UI label
-     fields  — [{key, label, type, placeholder, hint}] — rendered into the
-               modal as a dynamic form
-     build   — (cfg, msg) => { url, method, headers, body } — describes the
-               HTTP request to send `msg` to the user's account / channel
-
-   Storage: localStorage key 'aa_mobile_alerts_v1' holds { provider, fields }.
-   Public surface:
-     _maGetConfig() / _maSetConfig(cfg) / _maClearConfig()
-     _maIsConfigured()
-     _maSend(message)             — fire-and-forget POST, surfaces errors via toast
-     _maOpenModal / _maCloseModal — Live → Mobile Alerts… settings UI
-     _maTestSend                   — Test button handler
+   Until v3.114.0 Mobile Alerts posted to one of six third-party providers
+   (ntfy.sh, Pushover, Discord, Telegram, Slack, custom webhook). ntfy.sh began
+   refusing every publish from a web page in December 2026, and the providers
+   were removed in v3.115.0: the SimFly Alerts phone page (PHONE ALERTS below)
+   is now the only method. A legacy provider config left in localStorage under
+   'aa_mobile_alerts_v1' is deleted on startup and the pilot is told once.
+   _maToLatin1Safe survives because the filename helpers further down use it.
    =========================================================================== */
-const _MA_LS_KEY = 'aa_mobile_alerts_v1';
-
-const _MA_PROVIDERS = [
-  {
-    id: 'ntfy',
-    label: 'ntfy.sh',
-    blurb: 'Free, no account. Install the ntfy app on your phone, subscribe to your topic name, and you\'re done. Pick a long random topic — anyone who guesses it can read your alerts. Topic name MUST be 8 characters or fewer.',
-    fields: [
-      { key: 'topic', label: 'Topic',  type: 'text', placeholder: 'sfly9f3x', hint: 'Anything unguessable, 8 characters max. This IS your channel — keep it secret.', maxlength: 8 },
-      { key: 'title', label: 'Title (optional)', type: 'text', placeholder: 'SimFly Active Airports', hint: 'Shown as the notification title on your phone. The triggering alert type is auto-appended (e.g. "… - Top of Descent"). Plain ASCII / Latin-1 only — smart-quote, em-dash and ellipsis are auto-normalized as you type; anything outside Latin-1 (CJK, emoji, etc.) is dropped because ntfy carries the title in an HTTP header, which can\'t represent those code points.' },
-      { key: 'priority', label: 'Priority', type: 'select', options: ['max (sound + bypass Do Not Disturb)', 'high (sound + heads-up)', 'default (silent notification)', 'low', 'min'], hint: 'Android plays the notification sound on max or high — default and below stay silent. Max also bypasses Do Not Disturb so it wakes you. Defaults to Max.' }
-    ],
-    build(cfg, msg) {
-      // Topic tolerance — strip whitespace, and if the user pasted a full
-      // URL (e.g. "https://ntfy.sh/mytopic") extract just the topic name.
-      // ntfy 404s on URL-encoded `/`, percent escapes, leading/trailing
-      // spaces, etc., so normalising here turns the most common copy-paste
-      // mistakes into a working request instead of an opaque HTTP 404.
-      let topic = String(cfg.topic || '').trim();
-      const m = topic.match(/^https?:\/\/[^/]+\/(.+)$/i);
-      if (m) topic = m[1];
-      topic = topic.replace(/^\/+|\/+$/g, '');  // strip leading/trailing slashes
-      const headers = { 'Content-Type': 'text/plain' };
-      if (cfg.title) headers['Title'] = String(cfg.title).trim();
-      headers['Tags'] = 'airplane';
-      // ntfy Priority header (1=min, 2=low, 3=default, 4=high, 5=max). Map
-      // the human-readable dropdown selection back to its numeric code.
-      // Without this, ntfy's default (3) shows a silent notification on
-      // Android — fine for "FYI" services but wrong for an alarm forwarder.
-      const prioMap = { 'max':5, 'high':4, 'default':3, 'low':2, 'min':1 };
-      const prioSel = String(cfg.priority || 'max').split(' ')[0].toLowerCase();
-      const prio = prioMap[prioSel] != null ? prioMap[prioSel] : 5;
-      headers['Priority'] = String(prio);
-      return { url: 'https://ntfy.sh/' + topic, method: 'POST', headers, body: msg };
-    },
-    validate(cfg) {
-      let topic = String(cfg.topic || '').trim();
-      const m = topic.match(/^https?:\/\/[^/]+\/(.+)$/i);
-      if (m) topic = m[1];
-      topic = topic.replace(/^\/+|\/+$/g, '');
-      if (!topic) return 'Topic is required.';
-      if (!/^[A-Za-z0-9._\-]+$/.test(topic)) return 'Topic name can only contain letters, numbers, dashes, underscores, and dots — no spaces or slashes.';
-      // v2.88.0 — hard 8-character cap (per user spec). The maxlength on
-      // the input handles typing; this catches paste / URL extraction.
-      if (topic.length > 8) return 'Topic name must be 8 characters or fewer.';
-      return null;
-    }
-  },
-  {
-    id: 'pushover',
-    label: 'Pushover',
-    blurb: 'One-time US$5 per platform. Install the Pushover app, log in, copy your User Key. Then create an application at pushover.net/apps to get an API Token.',
-    fields: [
-      { key: 'token', label: 'API Token',  type: 'text', placeholder: 'azGDORePK8gMaC0QOYAMyEEuzJnyUi', hint: 'From pushover.net → Your Applications.' },
-      { key: 'user',  label: 'User Key',   type: 'text', placeholder: 'uQiRzpo4DXghDmr9QzzfQu27cmVRsG', hint: 'Shown on your Pushover dashboard after login.' },
-      { key: 'title', label: 'Title (optional)', type: 'text', placeholder: 'SimFly Active Airports', hint: 'Notification title shown on phone.' }
-    ],
-    build(cfg, msg) {
-      const body = new URLSearchParams();
-      body.append('token', cfg.token || '');
-      body.append('user',  cfg.user  || '');
-      body.append('message', msg);
-      if (cfg.title) body.append('title', cfg.title);
-      return { url: 'https://api.pushover.net/1/messages.json', method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() };
-    },
-    validate(cfg) {
-      if (!cfg.token || !cfg.token.trim()) return 'API Token is required.';
-      if (!cfg.user  || !cfg.user.trim())  return 'User Key is required.';
-      return null;
-    }
-  },
-  {
-    id: 'discord',
-    label: 'Discord webhook',
-    blurb: 'Create a webhook in any Discord channel (Edit Channel → Integrations → Webhooks → New Webhook → Copy URL). Anyone in that channel will see the alert; enable Discord mobile notifications on the channel to get a phone buzz.',
-    fields: [
-      { key: 'url',      label: 'Webhook URL', type: 'text', placeholder: 'https://discord.com/api/webhooks/…', hint: 'The full Copy Webhook URL value from Discord.' },
-      { key: 'username', label: 'Username (optional)', type: 'text', placeholder: 'SimFly Active Airports', hint: 'Display name for the message; defaults to the webhook\'s configured name.' }
-    ],
-    build(cfg, msg) {
-      const payload = { content: msg };
-      if (cfg.username) payload.username = cfg.username;
-      return { url: cfg.url || '', method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
-    },
-    validate(cfg) { return (cfg.url && /^https:\/\/discord(app)?\.com\/api\/webhooks\//.test(cfg.url.trim())) ? null : 'Webhook URL must start with https://discord.com/api/webhooks/'; }
-  },
-  {
-    id: 'telegram',
-    label: 'Telegram bot',
-    blurb: 'Create a bot via @BotFather in Telegram (/newbot) to get a Bot Token. Then message your bot and visit api.telegram.org/bot<TOKEN>/getUpdates to find your numeric Chat ID. Bots can only send to chats they\'ve been added to.',
-    fields: [
-      { key: 'token', label: 'Bot Token', type: 'text', placeholder: '123456:ABC-DEF…', hint: 'From @BotFather in Telegram.' },
-      { key: 'chat',  label: 'Chat ID',   type: 'text', placeholder: '987654321', hint: 'Your numeric Telegram user/chat ID.' }
-    ],
-    build(cfg, msg) {
-      const body = new URLSearchParams();
-      body.append('chat_id', cfg.chat || '');
-      body.append('text', msg);
-      return { url: 'https://api.telegram.org/bot' + encodeURIComponent(cfg.token || '') + '/sendMessage', method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() };
-    },
-    validate(cfg) {
-      if (!cfg.token || !cfg.token.trim()) return 'Bot Token is required.';
-      if (!cfg.chat  || !cfg.chat.trim())  return 'Chat ID is required.';
-      return null;
-    }
-  },
-  {
-    id: 'slack',
-    label: 'Slack webhook',
-    blurb: 'Create an Incoming Webhook in your Slack workspace (api.slack.com/apps → Your App → Incoming Webhooks → Add New Webhook to Workspace). Enable Slack mobile notifications on the destination channel.',
-    fields: [
-      { key: 'url', label: 'Webhook URL', type: 'text', placeholder: 'https://hooks.slack.com/services/…', hint: 'Full Slack webhook URL.' }
-    ],
-    build(cfg, msg) {
-      return { url: cfg.url || '', method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: msg }) };
-    },
-    validate(cfg) { return (cfg.url && /^https:\/\/hooks\.slack\.com\//.test(cfg.url.trim())) ? null : 'Webhook URL must start with https://hooks.slack.com/'; }
-  },
-  {
-    id: 'custom',
-    label: 'Custom webhook',
-    blurb: 'Any service that accepts an HTTP POST. Pick a Content-Type and a body template — use {{message}} where the alert text should go. CORS must be allowed on the receiving service.',
-    fields: [
-      { key: 'url',          label: 'URL',          type: 'text', placeholder: 'https://example.com/webhook', hint: 'Endpoint that will receive the POST.' },
-      { key: 'contentType',  label: 'Content-Type', type: 'select', options: ['application/json', 'application/x-www-form-urlencoded', 'text/plain'], hint: 'How the body is encoded.' },
-      { key: 'bodyTemplate', label: 'Body template', type: 'textarea', placeholder: '{"text":"{{message}}"}', hint: 'Use {{message}} as the placeholder for the alert text.' }
-    ],
-    build(cfg, msg) {
-      const tpl = cfg.bodyTemplate || '{{message}}';
-      const safe = (cfg.contentType === 'application/json') ? msg.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n') : msg;
-      const body = tpl.replace(/\{\{message\}\}/g, safe);
-      return { url: cfg.url || '', method: 'POST', headers: { 'Content-Type': cfg.contentType || 'text/plain' }, body };
-    },
-    validate(cfg) {
-      if (!cfg.url || !/^https?:\/\//.test(cfg.url.trim())) return 'URL must start with http:// or https://';
-      if (!cfg.bodyTemplate || !cfg.bodyTemplate.trim())     return 'Body template is required.';
-      return null;
-    }
-  }
-];
-
-function _maProviderById(id) { return _MA_PROVIDERS.find(p => p.id === id) || null; }
-
-function _maGetConfig() {
+const _MA_LEGACY_LS = 'aa_mobile_alerts_v1';
+let _maLegacyRemoved = false;
+(function _maRemoveLegacy() {
   try {
-    const raw = localStorage.getItem(_MA_LS_KEY);
-    if (!raw) return null;
-    const cfg = JSON.parse(raw);
-    if (!cfg || !cfg.provider) return null;
-    return cfg;
-  } catch (_) { return null; }
-}
-function _maSetConfig(cfg)   { try { localStorage.setItem(_MA_LS_KEY, JSON.stringify(cfg)); } catch (_) {} }
-function _maClearConfig()    { try { localStorage.removeItem(_MA_LS_KEY); } catch (_) {} }
-function _maIsConfigured() {
-  const cfg = _maGetConfig();
-  if (!cfg) return false;
-  const p = _maProviderById(cfg.provider);
-  if (!p) return false;
-  return p.validate(cfg.fields || {}) === null;
-}
+    if (localStorage.getItem(_MA_LEGACY_LS) != null) { localStorage.removeItem(_MA_LEGACY_LS); _maLegacyRemoved = true; }
+    localStorage.removeItem('aa_phone_alerts_beta');
+    // Saved Default Alerts used to carry the provider config (tokens, webhook URLs) too.
+    const raw = localStorage.getItem('simfly_aa_afk_defaults');
+    if (raw) {
+      const d = JSON.parse(raw);
+      if (d && d.mobileAlerts) { d.mobileAlerts = null; localStorage.setItem('simfly_aa_afk_defaults', JSON.stringify(d)); _maLegacyRemoved = true; }
+    }
+  } catch (_) {}
+})();
+window.addEventListener('load', () => {
+  if (!_maLegacyRemoved) return;
+  setTimeout(() => {
+    if (typeof _aaRtToast === 'function') _aaRtToast('📱 Mobile Alerts no longer uses ntfy.sh, Pushover, Discord, Telegram, Slack or webhooks, and your old settings were removed. Pair your phone under 🔌 Live → Mobile Alerts to keep getting alerts.', 'warn');
+  }, 2500);
+});
 
-// v2.88.0 — Optional `opts.alertType` appends the human-readable alarm
-// type to the user's configured Title (e.g. "SimFly Active Airports -
-// Top of Descent") so the phone notification surfaces the type without
-// having to read the body. Providers without a `title` field (Discord,
-// Telegram, Slack, Custom) ignore the suffix — the alarm type is already
-// in the body.
-//
-// v2.90.9 — Two encoding fixes after a real-world report:
-//   1. The separator was " — " (em-dash U+2014) which is OUTSIDE Latin-1.
-//      HTTP/1.1 header values must be ISO-8859-1 (code points ≤ 0xFF), so
-//      ntfy's Title header (and Pushover's title field) blew up with
-//      "String contains non ISO-8859-1 code point" before the request
-//      even left the page. Now an ASCII hyphen " - ".
-//   2. Defense in depth: any string that ends up in an HTTP header gets
-//      run through _maToLatin1Safe() to transliterate the common Unicode
-//      typographic punctuation (em/en dashes, curly quotes, ellipsis)
-//      back to ASCII and drop anything else still > 0xFF. Covers user-
-//      typed Title values and per-alert names that happen to include
-//      non-Latin-1 characters (e.g. "Aéreo" works; "中文" gets dropped
-//      with a visible gap rather than a thrown TypeError).
+// Transliterates typographic punctuation to ASCII and drops anything above
+// Latin-1 (v2.90.9). Used by the filename helpers below.
 function _maToLatin1Safe(s) {
   if (s == null) return s;
   return String(s)
@@ -19571,73 +19396,21 @@ function _maToLatin1Safe(s) {
     .replace(/…/g, '...')           // …             → 3 dots
     .replace(/[^\x00-\xFF]/g, '');       // anything still > 0xFF: drop
 }
-function _maSanitizeHeaders(h) {
-  if (!h || typeof h !== 'object') return h;
-  const out = {};
-  Object.keys(h).forEach(k => { out[k] = _maToLatin1Safe(h[k]); });
-  return out;
-}
-
-function _maSend(message, opts) {
-  const cfg = _maGetConfig();
-  if (!cfg) return Promise.reject(new Error('Mobile Alerts not configured'));
-  const p = _maProviderById(cfg.provider);
-  if (!p) return Promise.reject(new Error('Unknown provider: ' + cfg.provider));
-  const err = p.validate(cfg.fields || {});
-  if (err) return Promise.reject(new Error(err));
-  let fields = cfg.fields || {};
-  if (opts && opts.alertType) {
-    fields = Object.assign({}, fields);
-    const base = (fields.title && String(fields.title).trim()) || 'SimFly Active Airports';
-    // v2.90.9 — ASCII hyphen separator (was em-dash). See _maToLatin1Safe.
-    fields.title = base + ' - ' + opts.alertType;
-  }
-  const req = p.build(fields, String(message || ''));
-  // v2.90.9 — sanitize every header value to Latin-1 (HTTP/1.1 requirement)
-  // so a non-ASCII character anywhere in the configured Title or in the
-  // appended alert type / alarm name doesn't tank the fetch with
-  // "String contains non ISO-8859-1 code point".
-  const safeHeaders = _maSanitizeHeaders(req.headers);
-  return fetch(req.url, { method: req.method, headers: safeHeaders, body: req.body, mode: 'cors' })
-    .then(r => {
-      if (r.ok) return r;
-      // On non-2xx, read the response body so the user sees the provider's
-      // own diagnostic ("topic name is invalid", "Invalid token", etc.)
-      // alongside the status code instead of a bare "HTTP 404".
-      return r.text().catch(() => '').then(body => {
-        const snippet = (body || '').trim().slice(0, 180);
-        const detail  = snippet ? ' — ' + snippet : '';
-        throw new Error('HTTP ' + r.status + detail);
-      });
-    });
-}
-
 /* ===========================================================================
-   PHONE ALERTS  (v3.114.0, testers only)
+   PHONE ALERTS  (v3.114.0; the only Mobile Alerts method since v3.115.0)
    ---------------------------------------------------------------------------
    Sends alarms to the SimFly Alerts phone page through the SimFly alert relay
-   (source: alert-relay/ in the private simfly-apps repo). Planned to replace
-   every Mobile Alerts provider; for now it is hidden behind a tester switch:
-   open Active Airports with ?phone-alerts=on (or =off) in the address.
-   While a phone is paired, alerts go to the phone page instead of the provider.
+   (source: alert-relay/ in the private simfly-apps repo). Never change
+   _PA_RELAY: every pilot's pairing lives on that address.
 
    Storage: 'aa_phone_alerts_v1' = { sendKey, paired }. The send key lets this
    app send to your phones; the phones only ever hold a one-way hash of it.
    =========================================================================== */
-const _PA_RELAY   = 'https://simfly-alerts-test.simfly-alert-relay.workers.dev';
+const _PA_RELAY   = 'https://simfly-alerts.simfly-alert-relay.workers.dev';
 const _PA_LS_KEY  = 'aa_phone_alerts_v1';
-const _PA_BETA_LS = 'aa_phone_alerts_beta';
 const _PA_QR_SRC  = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js';
 const _PA_QR_SRI  = 'sha512-ZDSPMa/JM1D+7kdg2x3BsruQ6T/JpJo3jWDWkCZsP+5yVyp1KfESqLI+7RqB5k24F7p2cV7i2YHh/890y6P6Sw==';
 
-(function _paBetaFromUrl() {
-  try {
-    const v = new URLSearchParams(window.location.search).get('phone-alerts');
-    if (v === 'on') localStorage.setItem(_PA_BETA_LS, '1');
-    else if (v === 'off') localStorage.removeItem(_PA_BETA_LS);
-  } catch (_) {}
-})();
-function _paBeta() { try { return localStorage.getItem(_PA_BETA_LS) === '1'; } catch (_) { return false; } }
 function _paGet() {
   try { const o = JSON.parse(localStorage.getItem(_PA_LS_KEY)); return (o && typeof o === 'object') ? o : null; } catch (_) { return null; }
 }
@@ -19652,11 +19425,11 @@ function _paSendKey() {
   _paSet(cur);
   return cur.sendKey;
 }
-// True when alerts should go to the phone page rather than a provider.
-function _paActive() { const c = _paGet(); return _paBeta() && !!(c && c.paired && c.sendKey); }
+// True when a phone is paired.
+function _paActive() { const c = _paGet(); return !!(c && c.paired && c.sendKey); }
 function _paSetPaired(on) { const c = _paGet() || {}; if (!!c.paired === !!on) return; c.paired = !!on; _paSet(c); _maUpdateMenuBadge(); if (typeof _afkRenderAlarmList === 'function') _afkRenderAlarmList(); }
-// Gate for every "forward to phone" control: a provider OR a paired phone.
-function _maCanForward() { return _maIsConfigured() || _paActive(); }
+// Gate for every "forward to phone" control.
+function _maCanForward() { return _paActive(); }
 
 const _PA_ERRORS = {
   'no-device':        'no phone is paired. Pair one under Live → Mobile Alerts.',
@@ -19737,10 +19510,8 @@ function _paGroupAlert(groupTitle, modeLabel, members) {
     }),
   };
 }
-// One call for the trip hook: the phone page when paired, else the provider.
-function _maForward(providerMsg, opts, phoneAlert) {
-  return _paActive() ? _paSend(phoneAlert) : _maSend(providerMsg, opts);
-}
+// One call for the trip hook.
+function _maForward(phoneAlert) { return _paSend(phoneAlert); }
 
 /* ===========================================================================
    AFK Alerts + Aircraft Data Panel  (v2.69.0)
@@ -20845,7 +20616,7 @@ function _afkSeedModalDuration(which) {
   if (unitEl) unitEl.style.display = '';
 }
 // v3.3.0 — Send-to-phone seed/read for the Geofence + Waypoint modals.
-// The row is only shown when a Mobile Alerts provider is configured;
+// The row is only shown when a phone is paired (Live → Mobile Alerts);
 // the checkbox always opens unchecked.
 function _afkSeedModalMobile(which) {
   const row = document.getElementById('afk' + which + 'MobileRow');
@@ -23844,7 +23615,7 @@ function _afkSaveDefaults() {
     if (!usedGroupIds.has(g.id)) return;
     groups[g.id] = { id: g.id, name: g.name || '', collapsed: !!g.collapsed, mode: g.mode || 'cascade' };
   });
-  const mobileAlerts = (typeof _maGetConfig === 'function') ? _maGetConfig() : null;
+  const mobileAlerts = null; // v3.115.0 — providers removed; field kept for format compatibility
   const bundle = {
     app: 'SimFly Active Airports', section: 'alarms', version: 3,
     exportedAt: new Date().toISOString(),
@@ -23918,11 +23689,6 @@ function _afkApplyAlarmBundle(payload) {
     _afkGroups._injectFromImport(newGid, { id: newGid, name: meta.name || '', collapsed: !!meta.collapsed, mode: meta.mode || 'cascade' });
   });
   try { _afkGroups._gc(); } catch (_) {}
-  // Mobile Alerts config — applied silently (user chose to include in defaults)
-  const fileMa = (payload.mobileAlerts && typeof payload.mobileAlerts === 'object') ? payload.mobileAlerts : null;
-  if (fileMa && fileMa.provider && typeof _maSetConfig === 'function') {
-    try { _maSetConfig(fileMa); } catch (_) {}
-  }
   // Collapse all imported cards
   _afkCollapsedCards.clear();
   importedIds.forEach(id => _afkCollapsedCards.add(id));
@@ -24692,7 +24458,7 @@ function _afkOnTripped(newTrips) {
     });
     newTrips.forEach(a => _afkScheduleAutoDismiss(a));
     // v2.85.0 — forward to phone any newly-tripped alarms that opted into
-    // Mobile alerts AND the user still has a configured provider. Fire-and-
+    // Mobile alerts AND a phone is still paired. Fire-and-
     // forget; failures surface as a toast but don't disrupt the alarm flow.
     // v2.94.0 — Group-aware batching. A non-cascade group completing fires
     // every member into newTrips in one tick (see _afkTick pass 2). Pre-
@@ -24718,12 +24484,7 @@ function _afkOnTripped(newTrips) {
       // Loose alarms — one push each (existing behaviour).
       loose.forEach(a => {
         const typeLabel = _afkAlarmTypeLabel(a.type);
-        let detail = '';
-        try { detail = _afkAlarmShortDescription(a, false).replace(/<[^>]+>/g, '').trim(); } catch (_) {}
-        const msg = '🔔 ' + typeLabel + (detail ? ' — ' + detail : '') + ' tripped.';
-        // v2.88.0 — pass typeLabel as alertType so providers with a title
-        // field (ntfy, Pushover) surface it as "Title — AlertType".
-        _maForward(msg, { alertType: typeLabel }, _paAlarmAlert(a)).catch(e => {
+        _maForward(_paAlarmAlert(a)).catch(e => {
           _aaRtToast('📱 Mobile alert failed (' + typeLabel + '): ' + (e && e.message ? e.message : 'send error'), 'warn');
         });
       });
@@ -24740,11 +24501,8 @@ function _afkOnTripped(newTrips) {
         const mode = _afkGroupMode(gid);
         const modeLabel = (mode === 'concurrent') ? 'concurrent' : (mode === 'sequential') ? 'sequential' : 'group';
         const groupTitle = gName || 'Alert group';
-        const msg = '🔔 ⛓ ' + groupTitle + ' (' + modeLabel + ') — ' +
-                    members.length + ' alert' + (members.length === 1 ? '' : 's') + ' tripped.';
-        // alertType title = group name OR "Alert group" so the phone
-        // surfaces it cleanly. Single composite push, not N.
-        _maForward(msg, { alertType: groupTitle }, _paGroupAlert(groupTitle, modeLabel, members)).catch(e => {
+        // Single composite alert, not N.
+        _maForward(_paGroupAlert(groupTitle, modeLabel, members)).catch(e => {
           _aaRtToast('📱 Mobile alert failed (' + groupTitle + '): ' + (e && e.message ? e.message : 'send error'), 'warn');
         });
       });
@@ -25053,12 +24811,9 @@ function _afkExportAlarms() {
       mode:      g.mode || 'cascade',  // v2.92.2 — preserve mode in export
     };
   });
-  // v2.85.0 (v3) — bundle the Mobile Alerts provider config alongside so a
-  // saved alarm set is fully portable. NB: the file will contain whatever
-  // tokens / webhook URLs / topic names the user has configured, which is
-  // fine for personal backup but a reason to be careful where the file is
-  // shared. The export toast calls this out.
-  const mobileAlerts = (typeof _maGetConfig === 'function') ? _maGetConfig() : null;
+  // v3.115.0 — Mobile Alerts providers were removed, so `mobileAlerts` is
+  // always null. The field stays so the file format remains v3.
+  const mobileAlerts = null;
   const payload = {
     app:     'SimFly Active Airports',
     section: 'alarms',
@@ -25066,7 +24821,7 @@ function _afkExportAlarms() {
     exportedAt: new Date().toISOString(),
     alarms:  alarms,
     groups:  groups,         // v2 (v2.83.0+) — alarm groups bundled alongside
-    mobileAlerts: mobileAlerts, // v3 (v2.85.0+) — provider + fields (or null)
+    mobileAlerts: mobileAlerts, // v3 (v2.85.0+); always null since v3.115.0
   };
   try {
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -25081,8 +24836,7 @@ function _afkExportAlarms() {
     a.click();
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    const maSuffix = mobileAlerts ? ' + Mobile Alerts settings' : '';
-    _aaRtToast('💾 Saved ' + alarms.length + ' alarm(s)' + maSuffix + ' to disk.', 'ok');
+    _aaRtToast('💾 Saved ' + alarms.length + ' alarm(s) to disk.', 'ok');
   } catch (err) {
     _aaRtToast('✕ Save failed: ' + (err && err.message ? err.message : err), 'err');
   }
@@ -25114,21 +24868,10 @@ function _afkImportAlarms(input) {
       input.value = '';
       return;
     }
-    // v2.85.0 — pull the Mobile Alerts payload (v3+ files). If the file's
-    // provider config validates, we'll apply it after the alarm import; if
-    // the user already has a different provider configured we ask first so
-    // saved tokens don't get clobbered silently.
-    const fileMa = (payload.mobileAlerts && typeof payload.mobileAlerts === 'object') ? payload.mobileAlerts : null;
-    const fileMaValid = !!(fileMa && fileMa.provider && (typeof _maProviderById === 'function') && (function () {
-      const p = _maProviderById(fileMa.provider);
-      return p && p.validate(fileMa.fields || {}) === null;
-    })());
-    const currentMa = (typeof _maGetConfig === 'function') ? _maGetConfig() : null;
-    const maDiffers = fileMaValid && JSON.stringify(fileMa) !== JSON.stringify(currentMa);
+    // v3.115.0 — any `mobileAlerts` block in the file (old provider settings) is ignored.
     const current = _afkAlarms.count();
     const promptParts = [];
     if (current) promptParts.push('Replace the current ' + current + ' alarm(s) with ' + incoming.length + ' from this file? The current alarms will be removed.');
-    if (maDiffers && currentMa) promptParts.push('This file also contains Mobile Alerts settings (provider: ' + fileMa.provider + ') that differ from your current configuration. Applying the file will overwrite your existing Mobile Alerts settings.');
     // v2.87.1 — Airborne-import warning. Loading a fresh alarm set while
     // the aircraft is actually flying can fire some alarms immediately if
     // current state already satisfies their conditions (e.g., a Cruise
@@ -25213,15 +24956,6 @@ function _afkImportAlarms(input) {
     // and persistence stay consistent. The pre-import _gc only cleans
     // up the wiped-current state — this one covers the imported state.
     try { _afkGroups._gc(); } catch (_) {}
-    // v2.85.0 — apply the file's Mobile Alerts config (if any & valid) BEFORE
-    // re-rendering the alarm list so the per-alarm Mobile alert toggle rows
-    // appear in the right state on first paint. If the file carried no
-    // mobileAlerts block, leave the user's current provider config alone.
-    let maApplied = false;
-    if (fileMaValid && typeof _maSetConfig === 'function') {
-      _maSetConfig(fileMa);
-      maApplied = true;
-    }
     // Collapse all imported cards so a large set doesn't flood the modal.
     // Clear any stale ids from the previous set first (those alarms no
     // longer exist), then add every newly-imported id.
@@ -25233,8 +24967,7 @@ function _afkImportAlarms(input) {
     _afkRenderWaypointVisuals();
     _afkUpdateBtnState();
     _afkUpdateBadge();
-    const maSuffix = maApplied ? ' + Mobile Alerts settings' : '';
-    _aaRtToast('📂 Loaded ' + incoming.length + ' alarm(s)' + maSuffix + ' from disk.', 'ok');
+    _aaRtToast('📂 Loaded ' + incoming.length + ' alarm(s) from disk.', 'ok');
     // v2.85.2 — if a SimBrief plan is already loaded when the import
     // lands, run the same Smart-Load sweep that fires on plan plot so
     // plan-relative imports (DEP/ARR geofences, waypoint alarms) arm +
@@ -25391,7 +25124,7 @@ function _afkUpdateBadge() {
 
 // v3.3.0 — Badge on the Live → Mobile Alerts menu row: count of active
 // (enabled) alarms that forward to the phone. Hidden when zero or when no
-// provider is configured (in which case mobile forwarding can't happen).
+// phone is paired (in which case mobile forwarding can't happen).
 function _maUpdateMenuBadge() {
   const badge = document.getElementById('maMenuBadge');
   if (!badge) return;
@@ -26974,7 +26707,7 @@ function _afkRenderEditor(a) {
       '</div>';
   }
   // Per-alarm Mobile Alerts toggle (v2.85.0) — only rendered when the user has
-  // a configured provider under Live → Mobile Alerts. If they later clear the
+  // a paired phone under Live → Mobile Alerts. If they later clear the
   // provider, this row disappears on the next render and the on-trip hook
   // short-circuits, so no need to also clear a.mobileAlert.
   let mobileRow = '';
@@ -26983,7 +26716,7 @@ function _afkRenderEditor(a) {
     mobileRow =
       '<div class="afk-edit-row">' +
         '<span class="afk-edit-label">Mobile alert</span>' +
-        '<label class="afk-toggle" title="Send a push notification to your phone when this alarm trips, using the provider configured under Live → Mobile Alerts." onclick="event.stopPropagation()">' +
+        '<label class="afk-toggle" title="Send a push notification to your phone when this alarm trips, on the phone paired under Live → Mobile Alerts." onclick="event.stopPropagation()">' +
           '<input type="checkbox"' + checked + ' onchange="_afkSetAlarmMobileAlert(' + a.id + ', this.checked)">' +
         '</label>' +
         '<span style="color:var(--muted);font-family:Rajdhani,sans-serif;font-size:0.88rem;">Forward to phone when tripped</span>' +
@@ -33166,6 +32899,8 @@ const _MSF_SEC_SCENERY  = 'sceneryLibrary';
 // NEVER written to an MSF: large network caches (re-fetched on boot), dead-code
 // keys, and live-session ephemera that is meaningless to replay later.
 const _MSF_EXCLUDE = new Set([
+  'aa_mobile_alerts_v1',          // v3.115.0 — removed provider settings (held tokens); deleted on startup
+  'aa_phone_alerts_beta',         // v3.115.0 — retired tester switch
   'simfly_payout_db',            // airport DB cache — re-fetched every boot
   'simfly_payout_db_ts',         // timestamp companion to the payout DB cache
   'simfly_category_csv',         // category CSV cache — re-fetched every boot
@@ -33190,7 +32925,6 @@ const _MSF_ALERTS_KEYS = [
   'simfly_aa_afk_groups',
   'simfly_aa_afk_collapsed_cards',
   'simfly_aa_afk_alert_history',
-  'aa_mobile_alerts_v1',
   'aa_phone_alerts_v1',
 ];
 const _MSF_SCENERY_KEYS = [ 'simfly_aa_scenery_library' ];
@@ -33203,8 +32937,7 @@ const _MSF_FEATURE_LABELS = {
   'simfly_aa_afk_groups':          'Alarm groups',
   'simfly_aa_afk_collapsed_cards': 'Collapsed alarm cards',
   'simfly_aa_afk_alert_history':   'Alert history',
-  'aa_mobile_alerts_v1':           'Mobile Alerts settings',
-  'aa_phone_alerts_v1':            'Phone pairing (phone page)',
+  'aa_phone_alerts_v1':            'Phone pairing (Mobile Alerts)',
   'simfly_aa_scenery_library':     'Scenery Library entries',
 };
 
@@ -33212,7 +32945,6 @@ const _MSF_FEATURE_LABELS = {
 // _MSF_GROUP_ORDER. Any non-excluded key NOT found here is still saved/loaded;
 // it just shows under "Other settings" with its raw key as the label.
 const _MSF_SETTINGS_REGISTRY = {
-  'aa_phone_alerts_beta':          { label: 'Phone page alerts (tester switch)', group: 'Alert defaults & settings' },
   // v3.97.0 - which clock the arrival time beside a flight-time estimate uses.
   'simfly_aa_time_mode':              { label:'Arrival time clock (mine / departure / arrival)', group:'Aircraft & calibration' },
   // Appearance
@@ -51081,7 +50813,7 @@ function rgSendToFlightPlanner() {
             </ul>
             <strong>Sounds</strong> &mdash; five synthesized tones (Digital Clock, Klaxon, Soft Chime, Urgent Beeper, Gentle Bell) picked per alarm. Click the ▶ button in any card or the geofence sub-modal to preview without arming.<br/><br/>
             <strong>Sound duration</strong> &mdash; each alarm has a <em>Sound for</em> picker: <em>Auto-dismiss after&hellip;</em> a seconds value (the sound auto-stops after the chosen interval and the alarm is dismissed automatically) OR <em>Indefinite (until dismissed)</em> (the sound loops until you click DISMISS ALL or the ✕ on the trip overlay row). <strong>v3.3.0:</strong> new alarms now default to <em>Auto-dismiss after 10 seconds</em> (or your saved preference) instead of indefinite, so an alarm you miss stops on its own; switch any card to <em>Indefinite</em> if you want it to keep sounding. If you change the seconds value, it&rsquo;s saved as your default for future new alarms. The <em>Sound for</em> picker also appears on the Geofence and Waypoint quick-add modals so you can set the duration up-front without revisiting the main Alerts modal afterwards.<br/><br/>
-            <strong>Send to phone from the quick-add modals</strong> (v3.3.0) &mdash; the Geofence and Add Waypoint Alarm pop-ups now carry a <em>Send to phone</em> checkbox, so you can forward those alarms to your phone at creation time instead of opening the alarm card afterward. The checkbox only appears once a Mobile Alerts provider is configured (Live &rarr; Mobile Alerts).<br/><br/>
+            <strong>Send to phone from the quick-add modals</strong> (v3.3.0) &mdash; the Geofence and Add Waypoint Alarm pop-ups now carry a <em>Send to phone</em> checkbox, so you can forward those alarms to your phone at creation time instead of opening the alarm card afterward. The checkbox only appears once a phone is paired (Live &rarr; Mobile Alerts).<br/><br/>
             <strong>Drag any number to scrub it</strong> (v3.3.0) &mdash; every numeric field in the Alerts panel and the Geofence / Waypoint pop-ups (timer h/m/s, geofence radius, auto-dismiss seconds, telemetry-loss threshold, altitudes, Min descent, conditional values) supports the same click-and-drag gesture: press on the field and drag up to increase or down to decrease. <strong>v3.93.0 &mdash; the gesture is now a throttle, not a slider.</strong> How far you hold the mouse from the point you clicked sets how <em>fast</em> the value runs, the way a held-down zoom button accelerates &mdash; hold a few pixels off for single steps, push further out to sweep (roughly 2 steps a second just outside the dead zone, 9 at 20&nbsp;px, 29 at 50&nbsp;px, 287 at 300&nbsp;px). Holding still keeps it running; returning to the click point stops it where it is rather than rewinding. Before v3.93.0 the field moved a fixed one step per four pixels, so a 0.1&nbsp;nm radius or a one-second threshold took most of a screen height of dragging to travel any distance. A quick flick past the dead zone still moves exactly one step, and a plain click still focuses the field for keyboard entry.<br/><br/>
             <strong>Keyboard shortcut</strong> &mdash; on the per-geofence sub-modal and per-waypoint quick-add modal, press <strong>Enter</strong> to commit the alarm without reaching for the Add Alarm button.<br/><br/>
             <strong>Reorder &amp; prioritize</strong> &mdash; grab the <strong>⋮⋮</strong> handle on the far left of any alarm card and drag it up or down to re-rank. The <strong>expand/collapse chevron</strong> sits immediately after the drag handle (▶ collapsed, ▼ expanded); the enable toggle and ✕ delete button stay on the right.<br/><br/>
@@ -51134,29 +50866,21 @@ function rgSendToFlightPlanner() {
         <div class="help-feature-body">
           <div class="help-feature-title">Mobile Alerts</div>
           <div class="help-feature-desc">
-            Send AA alarm trips straight to your phone so you can step away from the sim and still know when something fires. Open <strong>🔌 Live &rarr; 📱 Mobile Alerts&hellip;</strong> in the map header, pick a provider, fill in the fields, click <strong>▶ Test</strong> to confirm delivery, then <strong>Save</strong>. From that point on, every alarm card in 🔔 Alerts gains a <strong>Mobile alert</strong> toggle &mdash; flip it on for any alarm you want forwarded to your phone.<br/><br/>
+            Get Active Airports alarms on your phone so you can step away from the sim and still know when something fires. Open <strong>🔌 Live &rarr; 📱 Mobile Alerts&hellip;</strong> in the map header, click <strong>Pair phone</strong> and scan the QR code with your phone&rsquo;s camera (or type the short code shown beside it at the web address given). This opens the <strong>SimFly Alerts</strong> page on your phone: tap <strong>Turn on alerts</strong> and allow notifications. No app, account or sign-up is needed. On Android use Chrome; on iPhone the page shows you how to add it to your Home Screen first.<br/><br/>
 
-            <strong>Provider presets</strong> (pick one):
-            <ul style="margin:0.4rem 0 0.4rem 1.4rem;padding:0;">
-              <li><strong>ntfy.sh</strong> &mdash; free, no account. Install the <em>ntfy</em> app on your phone, subscribe to the topic name you choose, and you&rsquo;re done. The topic IS the channel &mdash; anyone who guesses it can read your alerts, so pick something unguessable (the app suggests random strings; the input is now capped at <strong>8 characters</strong>). Priority defaults to <em>Max (sound + bypass Do Not Disturb)</em> so alerts wake you. The triggering alarm type is appended to the notification title automatically (e.g. <em>&ldquo;SimFly Active Airports - Top of Descent&rdquo;</em>). <strong>Title characters are Latin-1 only</strong> &mdash; ntfy carries the title in an HTTP header so anything outside that range (CJK, emoji, etc.) is stripped as you type. Smart-quote, em-dash and ellipsis are auto-normalized to ASCII so you don&rsquo;t lose meaning. Best for getting going in under a minute with zero setup cost. Every other provider in the dropdown is marked <em>(beta)</em>.</li>
-              <li><strong>Pushover</strong> &mdash; one-time US$5 per platform (iOS / Android / desktop). Install Pushover, copy your <em>User Key</em>, create an application at <em>pushover.net/apps</em> for an <em>API Token</em>, paste both in. Most polished delivery of the bunch &mdash; per-message priorities, custom alert sounds, and emergency re-alerting until acknowledged.</li>
-              <li><strong>Discord webhook</strong> &mdash; in any Discord channel: <em>Edit Channel &rarr; Integrations &rarr; Webhooks &rarr; New Webhook &rarr; Copy URL</em>. Paste the URL. Alerts land as messages in that channel, and Discord&rsquo;s mobile app handles the push notification &mdash; enable channel notifications on your phone. Optionally override the webhook&rsquo;s display name with a <em>Username</em> field.</li>
-              <li><strong>Telegram bot</strong> &mdash; chat with <em>@BotFather</em> in Telegram and run <code>/newbot</code> to get a <em>Bot Token</em>. Then message your bot once and visit <code>api.telegram.org/bot&lt;TOKEN&gt;/getUpdates</code> in a browser to find your numeric <em>Chat ID</em>. Telegram bots can only send to chats they&rsquo;ve been added to.</li>
-              <li><strong>Slack webhook</strong> &mdash; create an <em>Incoming Webhook</em> at <em>api.slack.com/apps</em> for your workspace and paste the resulting URL. Alerts land in the configured channel; the Slack mobile app pushes them as long as you have channel notifications enabled.</li>
-              <li><strong>Custom webhook</strong> &mdash; any service that accepts an HTTP POST. Pick a Content-Type (<em>application/json</em>, <em>x-www-form-urlencoded</em>, or <em>text/plain</em>) and write a <em>body template</em> using <code>{{message}}</code> as the placeholder for the alert text. Covers self-hosted ntfy, Gotify, Home Assistant webhooks, IFTTT webhooks, and anything else. The receiving service must allow browser-origin POSTs (CORS).</li>
-            </ul>
+            <strong>Per-alarm opt-in.</strong> Once a phone is paired, every alarm card in 🔔 Alerts gains a <strong>Mobile alert</strong> toggle &mdash; switch it on for each alarm you want forwarded. The Geofence and Add Waypoint Alarm pop-ups have a matching <em>Send to phone</em> checkbox. Alarms in a concurrent or sequential group arrive as one alert listing the group&rsquo;s alarms.<br/><br/>
 
-            <strong>Test before you trust it.</strong> The modal&rsquo;s <strong>▶ Test</strong> button sends a real notification using the values currently in the form (without saving them), and the status line below confirms <em>"✓ Test sent. Check your phone."</em> on success or shows the HTTP error on failure. Run this before relying on the setup &mdash; it&rsquo;s much better to discover a wrong topic / token / URL while still in the dialog than during a 7-hour cruise.<br/><br/>
+            <strong>Phone message.</strong> Each alarm card also has a <strong>Phone message</strong> box. Whatever you type there (up to 100 characters) is shown in large type on the phone when that alarm trips, so you know at a glance what to do. Left blank, the phone shows the alarm&rsquo;s name or type. Every alert also says what triggered it and, when live tracking and a SimBrief plan are available, your altitude and the distance and time left to your destination.<br/><br/>
 
-            <strong>Per-alarm opt-in.</strong> The Mobile alert toggle on each alarm card is independent &mdash; you might want <em>Descent Started</em> and <em>Geofence (Arrival)</em> forwarded to your phone but skip a frequent <em>Timer</em> alarm. Every newly-tripped alarm with the toggle on fires its own notification, so you get one buzz per event &mdash; even within a group. <strong>v3.3.0:</strong> the Geofence and Add Waypoint Alarm quick-add pop-ups now include a <em>Send to phone</em> checkbox so you can opt these in at creation time.<br/><br/>
+            <strong>How it reaches you.</strong> While the SimFly Alerts page is open on the phone, it sounds a loud alarm until you tap Stop (keep the phone&rsquo;s <em>media</em> volume up). When the page is closed or the phone is locked, you get a phone notification instead. Stopping the alarm on one device stops it on your other paired devices.<br/><br/>
 
-            <strong>Menu badge.</strong> Once a provider is configured, the <strong>Live &rarr; 📱 Mobile Alerts</strong> menu row shows a red count badge of how many <em>active</em> (enabled) alarms are set to forward to your phone &mdash; an at-a-glance confirmation that something will actually reach you while you&rsquo;re away. It hides when the count is zero or no provider is configured.<br/><br/>
+            <strong>Test before you trust it.</strong> <strong>▶ Test phone</strong> sends a test alert to every paired device and reports how each was reached &mdash; <em>alarm on the open page</em> or <em>notification</em>. If an alarm cannot reach any phone during a flight, a message on screen says so and why; the alarm itself still sounds here as normal.<br/><br/>
 
-            <strong>Mobile Alerts adds to, never replaces.</strong> The in-tab alarm sound, full-screen overlay, and tab-title flash all behave exactly as before. The phone push is fire-and-forget on top &mdash; if the POST fails (offline, bad token, CORS), AA toasts a soft warning naming the alarm and the error, but the alarm itself still trips normally.<br/><br/>
+            <strong>Devices.</strong> You can pair up to 10 devices; each is listed with a <strong>Remove</strong> button. The <strong>Live &rarr; 📱 Mobile Alerts</strong> menu row shows a red badge counting the active alarms set to forward to your phone.<br/><br/>
 
-            <strong>Storage and privacy.</strong> Provider settings are stored locally in <code>localStorage</code> under the key <code>aa_mobile_alerts_v1</code>. Tokens, webhook URLs, and topic names never leave your browser except as the body of the HTTPS POST to the provider you configured. Click <strong>Clear</strong> in the modal to wipe the settings entirely &mdash; the per-alarm Mobile alert toggles also disappear from every alarm card, since the row only renders when a provider is configured.<br/><br/>
+            <strong>Privacy.</strong> Alerts pass through the SimFly alert relay, which keeps them for 24 hours so a phone that briefly lost signal can catch up. Your pairing lives in this browser and is included in the Master Save File. Saved alert files (⤓ Save Alerts) do not include it, so they are safe to share. Pairings unused for 60 days expire.<br/><br/>
 
-            <strong>Travel with your alarms.</strong> The 🔔 Alerts modal's <strong>⤓ Save Alerts</strong> button bundles your Mobile Alerts provider configuration alongside the alarm queue in the exported JSON, and <strong>⤒ Load Alerts</strong> applies it on the way back in. The <strong>⭐ Save Defaults</strong> button saves the same bundle to localStorage for auto-load on plan load (and <strong>⭐ Load Defaults</strong> pulls it back into the modal on demand). One file is enough to recreate the whole setup on another machine. If the file's Mobile Alerts settings would overwrite a different existing configuration on load, AA asks first &mdash; you can choose to keep your current settings. Older save files that predate v2.85.0 still import cleanly and leave the current Mobile Alerts config alone. <em>Note that exported files contain whatever tokens / webhook URLs / topic names you have configured</em>, so they&rsquo;re fine for personal backup but worth being careful with when shared.
+            <strong>Earlier providers.</strong> Until v3.114.0, Mobile Alerts sent through ntfy.sh, Pushover, Discord, Telegram, Slack or a custom webhook. ntfy.sh stopped accepting alerts from web pages in December 2026, and all of them were replaced by the phone page in v3.115.0. Old provider settings are removed automatically.
           </div>
         </div>
       </div>
@@ -51262,8 +50986,23 @@ function rgSendToFlightPlanner() {
 
       <div class="release" data-tag="feature">
         <div class="release-header">
-          <span class="release-version">v3.114.0</span>
+          <span class="release-version">v3.115.0</span>
           <span class="release-date">Dec 26, 2026 &middot; Current</span>
+          <span class="release-tag feature">Feature</span>
+        </div>
+        <div class="release-divider"></div>
+        <ul class="release-notes">
+          <li><strong>Mobile Alerts now go to the SimFly Alerts page on your phone, for everyone.</strong> Open <strong>Live &rarr; Mobile Alerts</strong>, click <strong>Pair phone</strong> and scan the QR code. No app, account or sign-up. The page sounds a loud alarm while it is open and sends a phone notification when it is closed or the phone is locked. Each alarm card keeps its <strong>Mobile alert</strong> toggle and gains a <strong>Phone message</strong> box for your own words.</li>
+          <li><strong>ntfy.sh, Pushover, Discord, Telegram, Slack and custom webhooks removed.</strong> ntfy.sh stopped accepting alerts from web pages in December 2026, which is why Mobile Alerts showed <em>Failed to fetch</em>. Rather than keep a mix of providers that may break the same way, the phone page replaces all of them. If you had one set up, its settings (including any tokens or webhook addresses) are deleted from this browser and a message tells you to pair your phone instead.</li>
+          <li><strong>Saved alert files no longer carry notification settings.</strong> &#10515; Save Alerts and &#11088; Save Defaults used to include your provider tokens and webhook addresses. They now hold only your alarms, so an alerts file is safe to share. Your phone pairing is kept in the Master Save File.</li>
+          <li><strong>The tester switch is gone.</strong> The <code>?phone-alerts=on</code> address switch from v3.114.0 is no longer needed and is ignored.</li>
+        </ul>
+      </div>
+
+      <div class="release" data-tag="feature">
+        <div class="release-header">
+          <span class="release-version">v3.114.0</span>
+          <span class="release-date">Dec 26, 2026</span>
           <span class="release-tag feature">Feature</span>
         </div>
         <div class="release-divider"></div>
@@ -64517,7 +64256,6 @@ function rgSendToFlightPlanner() {
   .pa-dev button { padding:0.05rem 0.5rem; font-size:0.8rem; }
   .pa-actions { display:flex; align-items:center; gap:0.5rem; margin-top:0.6rem; }
   .pa-actions .ma-status { flex:1; min-width:0; height:2.6em; line-height:1.3; overflow:hidden; display:flex; align-items:center; }
-  #maProviderWrap.pa-off { opacity:0.45; }
   body.light-mode .pa-code b { color:#1a1f2e; }
   body.light-mode .ma-blurb { background:rgba(0,150,200,0.07); border-color:rgba(0,150,200,0.45); }
   :root{--aa-new-color:#d400aa;--aa-new-bg:rgba(212,0,170,0.18);--aa-new-ring-bg:rgba(212,0,170,.15);--aa-new-pulse-dur:6s}
@@ -64537,11 +64275,11 @@ function rgSendToFlightPlanner() {
     </div>
     <div class="modal-body ma-body">
       <div class="ma-intro">
-        Send a notification to your phone whenever an alarm trips. Pick a provider, fill in the fields, then enable the <strong>Mobile alert</strong> toggle on each alarm card you want to forward. The alarm sound and on-screen overlay still work as normal &mdash; this just adds a phone buzz on top.
+        Get your alarms on your phone when you step away from the sim. Pair your phone once, then switch on <strong>Mobile alert</strong> on each alarm card you want forwarded. On the phone, the SimFly Alerts page sounds a loud alarm while it is open and shows a notification when it is closed or the phone is locked. The alarm sound and overlay here work as normal.
       </div>
-      <div id="paSection" class="pa-section" hidden>
-        <div class="pa-title">Phone page <span class="pa-beta">testers</span></div>
-        <div class="pa-intro">Pair a phone and alerts go to the SimFly Alerts page on it, with a loud alarm and a notification, instead of the provider below. Use Chrome on Android.</div>
+      <div id="paSection" class="pa-section">
+        <div class="pa-title">Your phone</div>
+        <div class="pa-intro">Scan the QR code with your phone's camera. On Android, open it in Chrome; on iPhone, the page shows you how to add it to your Home Screen. No app or account needed.</div>
         <div class="pa-grid">
           <div id="paQr" class="pa-qr"><span>Click <b>Pair phone</b> to show a QR code.</span></div>
           <div class="pa-side">
@@ -64556,58 +64294,27 @@ function rgSendToFlightPlanner() {
           <span id="paStatus" class="ma-status info"></span>
         </div>
       </div>
-      <div id="maProviderWrap">
-      <div class="ma-row">
-        <span class="ma-label">Provider</span>
-        <select id="maProviderSelect" class="ma-select" onchange="_maOnProviderChange()"></select>
-      </div>
-      <div id="maBlurb" class="ma-blurb"></div>
-      <div id="maFields"></div>
-      </div>
     </div>
     <div class="afk-modal-footer">
-      <span id="maStatus" class="ma-status info"></span>
-      <button class="rg-btn" onclick="_maTestSend()" title="Send a test notification to your phone using the current settings">▶ Test</button>
-      <button class="rg-btn" onclick="_maClearAndClose()" title="Remove all Mobile Alerts settings — alarm cards stop showing the mobile-alert toggle">Clear</button>
-      <button class="rg-btn" style="background:rgba(0,200,255,0.18);border-color:var(--accent);color:var(--accent);" onclick="_maSaveAndClose()">Save</button>
+      <button class="rg-btn" style="margin-left:auto;background:rgba(0,200,255,0.18);border-color:var(--accent);color:var(--accent);" onclick="_maCloseModal()">Close</button>
     </div>
   </div>
 </div>
 <script>
   // ---- Mobile Alerts modal driver (v2.85.0) ----
-  let _maDraft = null;   // working copy while modal is open
-
   function _maOpenModal() {
-    const cur = _maGetConfig();
-    _maDraft = cur ? JSON.parse(JSON.stringify(cur)) : { provider: 'ntfy', fields: {} };
-    if (!_MA_PROVIDERS.some(p => p.id === _maDraft.provider)) _maDraft.provider = 'ntfy';
-    _maDraft.fields = _maDraft.fields || {};
-    const sel = document.getElementById('maProviderSelect');
-    // v2.88.0 — only ntfy is considered stable. Every other provider gets
-    // a "(beta)" suffix so users know what they're picking. The provider
-    // .id is untouched so saved configs continue to round-trip.
-    sel.innerHTML = _MA_PROVIDERS.map(p => {
-      const display = (p.id === 'ntfy') ? p.label : (p.label + ' (beta)');
-      return '<option value="' + p.id + '"' + (p.id === _maDraft.provider ? ' selected' : '') + '>' + display + '</option>';
-    }).join('');
-    _maRenderProviderUI();
-    _maStatusInfo('');
     _paOpenSection();
     document.getElementById('maModal').classList.add('open');
   }
   function _maCloseModal() {
     document.getElementById('maModal').classList.remove('open');
-    _maDraft = null;
     _paStopWatch();
   }
 
-  // ---- Phone page pairing (v3.114.0, testers only) ----
+  // ---- Phone pairing (v3.114.0) ----
   let _paWatch = null, _paKnown = 0;
   function _paStatus(t, kind) { const s = document.getElementById('paStatus'); s.className = 'ma-status ' + (kind || 'info'); s.textContent = t; }
   function _paOpenSection() {
-    const on = _paBeta();
-    document.getElementById('paSection').hidden = !on;
-    if (!on) { document.getElementById('maProviderWrap').classList.remove('pa-off'); return; }
     document.getElementById('paQr').className = 'pa-qr';
     document.getElementById('paQr').innerHTML = '<span>Click <b>Pair phone</b> to show a QR code.</span>';
     document.getElementById('paCode').textContent = '';
@@ -64620,7 +64327,6 @@ function rgSendToFlightPlanner() {
     try { list = (await _paApi('GET', '/api/devices')).devices || []; }
     catch (e) { box.textContent = 'Could not load: ' + e.message; return null; }
     _paSetPaired(list.length > 0);
-    document.getElementById('maProviderWrap').classList.toggle('pa-off', list.length > 0);
     box.textContent = '';
     if (!list.length) { box.innerHTML = '<span style="color:var(--muted);">None yet.</span>'; return list; }
     list.forEach(d => {
@@ -64692,109 +64398,6 @@ function rgSendToFlightPlanner() {
     } catch (e) { _paStatus('✗ Not delivered: ' + e.message, 'err'); }
     _paRefreshDevices();
   }
-  function _maOnProviderChange() {
-    if (!_maDraft) return;
-    const sel = document.getElementById('maProviderSelect');
-    _maDraft.provider = sel.value;
-    _maDraft.fields = {};
-    _maRenderProviderUI();
-    _maStatusInfo('');
-  }
-  function _maRenderProviderUI() {
-    const p = _maProviderById(_maDraft.provider);
-    document.getElementById('maBlurb').innerHTML = p ? p.blurb : '';
-    const host = document.getElementById('maFields');
-    if (!p) { host.innerHTML = ''; return; }
-    host.innerHTML = p.fields.map(f => {
-      const v = (_maDraft.fields[f.key] != null) ? String(_maDraft.fields[f.key]) : '';
-      const safe = v.replace(/"/g, '&quot;').replace(/</g, '&lt;');
-      let input;
-      if (f.type === 'select') {
-        input = '<select class="ma-select" data-ma-key="' + f.key + '" oninput="_maFieldChange(this)">' +
-          (f.options || []).map(o => '<option value="' + o + '"' + (v === o ? ' selected' : '') + '>' + o + '</option>').join('') +
-        '</select>';
-      } else if (f.type === 'textarea') {
-        input = '<textarea class="ma-textarea" data-ma-key="' + f.key + '" placeholder="' + (f.placeholder || '').replace(/"/g, '&quot;') + '" oninput="_maFieldChange(this)">' + safe + '</textarea>';
-      } else {
-        // v2.88.0 — honour optional `maxlength` on a field (used by ntfy
-        // topic which is hard-capped at 8 chars).
-        const ml = (f.maxlength != null) ? ' maxlength="' + f.maxlength + '"' : '';
-        input = '<input type="text" class="ma-input" data-ma-key="' + f.key + '" value="' + safe + '" placeholder="' + (f.placeholder || '').replace(/"/g, '&quot;') + '"' + ml + ' oninput="_maFieldChange(this)" autocomplete="off" spellcheck="false">';
-      }
-      const hint = f.hint ? '<div class="ma-hint">' + f.hint + '</div>' : '';
-      return '<div class="ma-row"><span class="ma-label">' + f.label + '</span>' + input + hint + '</div>';
-    }).join('');
-    // Seed select-type fields with their default (first option) so the saved
-    // config has the field populated even if the user never touches it.
-    p.fields.forEach(f => {
-      if (f.type === 'select' && _maDraft.fields[f.key] == null && f.options && f.options.length) {
-        _maDraft.fields[f.key] = f.options[0];
-      }
-    });
-  }
-  function _maFieldChange(el) {
-    if (!_maDraft) return;
-    const k = el.getAttribute('data-ma-key');
-    if (!k) return;
-    // v2.90.10 — ntfy Title lands in an HTTP header (ISO-8859-1 only).
-    // Live-strip non-Latin-1 chars on every input so the user can't even
-    // sneak an em-dash or CJK character past us into storage. Other
-    // providers' Title fields go in the request BODY (UTF-8 fine), so
-    // we don't touch them. _maToLatin1Safe transliterates the common
-    // typographic Unicode to ASCII (em-dash → -, curly quotes → ',
-    // ellipsis → ...) and drops anything still > 0xFF.
-    if (_maDraft.provider === 'ntfy' && k === 'title' && el.tagName === 'INPUT') {
-      const before = el.value;
-      const cleaned = _maToLatin1Safe(before);
-      if (before !== cleaned) {
-        const pos = el.selectionStart;
-        el.value = cleaned;
-        const newPos = Math.min(pos != null ? pos : cleaned.length, cleaned.length);
-        try { el.setSelectionRange(newPos, newPos); } catch (_) {}
-      }
-    }
-    _maDraft.fields[k] = el.value;
-  }
-  function _maStatusInfo(t) { const s = document.getElementById('maStatus'); s.className = 'ma-status info'; s.textContent = t || ''; }
-  function _maStatusOk(t)   { const s = document.getElementById('maStatus'); s.className = 'ma-status ok';   s.textContent = t; }
-  function _maStatusErr(t)  { const s = document.getElementById('maStatus'); s.className = 'ma-status err';  s.textContent = t; }
-
-  function _maTestSend() {
-    if (!_maDraft) return;
-    const p = _maProviderById(_maDraft.provider);
-    if (!p) { _maStatusErr('Unknown provider.'); return; }
-    const err = p.validate(_maDraft.fields || {});
-    if (err) { _maStatusErr(err); return; }
-    _maStatusInfo('Sending test…');
-    const stamp = new Date().toLocaleTimeString();
-    // Temporarily activate the draft so _maSend uses it, then restore.
-    const prev = localStorage.getItem(_MA_LS_KEY);
-    try { localStorage.setItem(_MA_LS_KEY, JSON.stringify(_maDraft)); } catch (_) {}
-    _maSend('SimFly Active Airports — test notification (' + stamp + ')')
-      .then(() => _maStatusOk('✓ Test sent. Check your phone.'))
-      .catch(e => _maStatusErr('✗ ' + (e && e.message ? e.message : 'Send failed.')))
-      .finally(() => { try { if (prev == null) localStorage.removeItem(_MA_LS_KEY); else localStorage.setItem(_MA_LS_KEY, prev); } catch (_) {} });
-  }
-  function _maSaveAndClose() {
-    if (!_maDraft) { _maCloseModal(); return; }
-    const p = _maProviderById(_maDraft.provider);
-    if (!p) { _maStatusErr('Unknown provider.'); return; }
-    const err = p.validate(_maDraft.fields || {});
-    if (err) { _maStatusErr(err); return; }
-    _maSetConfig(_maDraft);
-    _aaRtToast('📱 Mobile Alerts saved — ' + p.label + '.', 'ok');
-    _maCloseModal();
-    // Re-render the alarm list so per-alarm Mobile alert toggles appear.
-    if (typeof _afkRenderAlarmList === 'function') _afkRenderAlarmList();
-    if (typeof _maUpdateMenuBadge === 'function') _maUpdateMenuBadge();
-  }
-  function _maClearAndClose() {
-    _maClearConfig();
-    _aaRtToast('📱 Mobile Alerts settings cleared.', 'warn');
-    _maCloseModal();
-    if (typeof _afkRenderAlarmList === 'function') _afkRenderAlarmList();
-    if (typeof _maUpdateMenuBadge === 'function') _maUpdateMenuBadge();
-  }
 </script>
 
 <!-- AFK Alerts Configuration Modal -->
@@ -64835,9 +64438,9 @@ function rgSendToFlightPlanner() {
           <button class="afk-btn-secondary" onclick="_afkOpenHistory()" title="Open the Alert History log — the last 100 alert events with timestamps, parameters, aircraft telemetry, and dismissal reason. You can plot any logged alert on the map for review.">📜 Alert History</button>
           <button class="afk-btn-secondary" id="afkGroupSelectedBtn" style="display:none" onclick="_afkGroupSelected()" title="Form a group from the currently Shift-selected alarms. Group members fire together; dismissing any one dismisses + disables all.">⛓ Group 0 Selected</button>
           <div aria-hidden="true" style="width:1px;height:1.6rem;background:rgba(255,255,255,0.18);margin:0 0.4rem;"></div>
-          <button class="afk-btn-secondary" onclick="document.getElementById('afkImportFileInput').click()" title="Replace the current alarm queue with a previously-saved JSON file. If the file includes Mobile Alerts settings, they're applied too (you'll be asked first if they would overwrite a different existing configuration). The local-storage autosave is overwritten.">⤒ Load Alerts</button>
+          <button class="afk-btn-secondary" onclick="document.getElementById('afkImportFileInput').click()" title="Replace the current alarm queue with a previously-saved JSON file. The local-storage autosave is overwritten.">⤒ Load Alerts</button>
           <input type="file" id="afkImportFileInput" accept="application/json,.json" style="display:none" onchange="_afkImportAlarms(this)">
-          <button class="afk-btn-secondary" onclick="_afkExportAlarms()" title="Save the current alarm queue (every alarm + its settings) AND your Mobile Alerts provider configuration (if any) to a JSON file on disk. Lets you keep multiple named alarm setups for different flights / aircraft. Note: the saved file will contain any tokens / webhook URLs you have configured.">⤓ Save Alerts</button>
+          <button class="afk-btn-secondary" onclick="_afkExportAlarms()" title="Save the current alarm queue (every alarm + its settings) to a JSON file on disk. Lets you keep multiple named alarm setups for different flights / aircraft. Your phone pairing is not included, so the file is safe to share.">⤓ Save Alerts</button>
           <div aria-hidden="true" style="width:1px;height:1.6rem;background:rgba(255,255,255,0.18);margin:0 0.4rem;"></div>
           <button class="afk-btn-secondary" id="afkLoadDefaultBtn" onclick="_afkLoadDefaultsManual()" oncontextmenu="_afkClearDefaults();return false" title="Load your saved Default Alerts into the modal now, replacing the current queue. Disabled when no defaults are saved. Right-click to clear your saved defaults.">⭐ Load Defaults</button>
           <button class="afk-btn-secondary" id="afkSaveDefaultBtn" onclick="_afkSaveDefaults()" title="Save the current alarm queue as your Default Alerts — stored in your browser and auto-loaded when a flight plan loads (if Auto-load is on in the Live menu). Disabled when no alerts are configured; asks before overwriting an existing default set.">⭐ Save Defaults</button>
@@ -64924,7 +64527,7 @@ function rgSendToFlightPlanner() {
       </div>
       <div class="afk-edit-row" id="afkWpMobileRow" style="margin-bottom:0.5rem;display:none;">
         <span class="afk-edit-label">Send to phone</span>
-        <label class="afk-toggle" title="Also send a push notification to your phone when this alarm trips, using the provider configured under Live → Mobile Alerts.">
+        <label class="afk-toggle" title="Also send a push notification to your phone when this alarm trips, on the phone paired under Live → Mobile Alerts.">
           <input type="checkbox" id="afkWpMobile">
         </label>
         <span style="color:var(--muted);font-family:Rajdhani,sans-serif;font-size:0.88rem;">Forward to phone when tripped</span>
@@ -65028,7 +64631,7 @@ function rgSendToFlightPlanner() {
       </div>
       <div class="afk-edit-row" id="afkGfMobileRow" style="margin-bottom:0.7rem;display:none;">
         <span class="afk-edit-label">Send to phone</span>
-        <label class="afk-toggle" title="Also send a push notification to your phone when this geofence trips, using the provider configured under Live → Mobile Alerts.">
+        <label class="afk-toggle" title="Also send a push notification to your phone when this geofence trips, on the phone paired under Live → Mobile Alerts.">
           <input type="checkbox" id="afkGfMobile">
         </label>
         <span style="color:var(--muted);font-family:Rajdhani,sans-serif;font-size:0.88rem;">Forward to phone when tripped</span>
@@ -65131,7 +64734,7 @@ function rgSendToFlightPlanner() {
             <button class="rg-btn rg-pulldown-row" id="stkpLiveBtn" style="display:none" onclick="_stkpButtonClick(event);_rgCloseAnyPulldown()" title="Live aircraft via SimToolkitPro (cloud, 10 s) — Shift-click to change token"><span class="rg-row-icon">🛩</span><span class="rg-btn-label">STKP Live</span></button>
             <button class="rg-btn rg-pulldown-row" id="liveAcFollowBtn" style="display:none" onclick="_liveAcToggleFollow(event);_rgCloseAnyPulldown()" title="Keep the map centred on the live aircraft as it moves — Shift-click here or use the row below to pick a different aircraft icon"><span class="rg-row-icon">📍</span><span class="rg-btn-label">Follow A/C</span></button>
             <button class="rg-btn rg-pulldown-row" onclick="_liveAcOpenIconPicker();_rgCloseAnyPulldown()" title="Pick a different aircraft marker icon (Airliner / Prop / Helicopter / Business Jet)"><span class="rg-row-icon">✈</span><span class="rg-btn-label">Aircraft Icon…</span></button>
-            <button class="rg-btn rg-pulldown-row" id="maMenuBtn" onclick="_maOpenModal();_rgCloseAnyPulldown()" title="Configure push-to-phone notifications — ntfy.sh, Pushover, Discord, Telegram, Slack, or a custom webhook. Once configured, every alarm card gains a Mobile alert toggle. The badge shows how many active alarms are set to forward to your phone."><span class="rg-row-icon">📱</span><span class="rg-btn-label">Mobile Alerts…</span><span class="ma-menu-badge" id="maMenuBadge"></span></button>
+            <button class="rg-btn rg-pulldown-row" id="maMenuBtn" onclick="_maOpenModal();_rgCloseAnyPulldown()" title="Pair your phone to get alarms on it through the SimFly Alerts page. Once paired, every alarm card gains a Mobile alert toggle. The badge shows how many active alarms are set to forward to your phone."><span class="rg-row-icon">📱</span><span class="rg-btn-label">Mobile Alerts…</span><span class="ma-menu-badge" id="maMenuBadge"></span></button>
             <!-- v2.89.2 — "Clear Flight Plan" row removed (the SimBrief item
                  above doubles as load/clear). v3.6.0 — "Clear Aircraft Track"
                  row removed too: the breadcrumb strip's green "Aircraft Track"
