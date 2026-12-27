@@ -9093,7 +9093,7 @@ body.light-mode #simfly-clock { color: rgba(15,40,80,0.75); background: rgba(0,6
 <div id="iconLabelPopup"></div>
 
 <script>
-const APP_VERSION = '3.115.0';
+const APP_VERSION = '3.116.0';
 
 // ── Live Weather (CheckWX) ────────────────────────────────────────────────
 const WX_API_KEY        = 'dfa6b0d3f22843d18eb8772e81';
@@ -19427,7 +19427,7 @@ function _paSendKey() {
 }
 // True when a phone is paired.
 function _paActive() { const c = _paGet(); return !!(c && c.paired && c.sendKey); }
-function _paSetPaired(on) { const c = _paGet() || {}; if (!!c.paired === !!on) return; c.paired = !!on; _paSet(c); _maUpdateMenuBadge(); if (typeof _afkRenderAlarmList === 'function') _afkRenderAlarmList(); }
+function _paSetPaired(on) { const c = _paGet() || {}; if (!!c.paired === !!on) return; c.paired = !!on; _paTelemetrySoon(); _paSet(c); _maUpdateMenuBadge(); if (typeof _afkRenderAlarmList === 'function') _afkRenderAlarmList(); }
 // Gate for every "forward to phone" control.
 function _maCanForward() { return _paActive(); }
 
@@ -19478,6 +19478,49 @@ function _paFlightDetail() {
   }
   return parts.join(' · ');
 }
+// ---- Live flight readout on the phone page (v3.116.0) ----------------------
+// Sent from _afkTick on each live fix, not from a timer, so it keeps flowing
+// while this tab is in the background. Every 10 s while a phone page is open;
+// when none is (the relay's reply says so), only a 60 s check-in. The relay
+// keeps it in memory only: it is never stored, pushed, or counted as an alert.
+const _PA_TELE_OPEN_MS = 10000, _PA_TELE_IDLE_MS = 60000;
+let _paTeleNext = 0, _paTeleBusy = false;
+// Same label as the data panel's NEXT ALERT: "Name (Type)", else the type.
+function _paNextAlarmLabel(nx) {
+  const userName = (nx.alarm.params && nx.alarm.params.label) ? String(nx.alarm.params.label).trim() : '';
+  const typeLbl  = _afkAlarmTypeLabel(nx.alarm.type);
+  const wpLeg    = (nx.alarm.type === 'waypoint' && nx.location && nx.location.label) ? ' (' + nx.location.label + ')' : '';
+  return userName ? (userName + ' (' + typeLbl + ')' + wpLeg) : (typeLbl + wpLeg);
+}
+function _paTelemetryPayload(ac) {
+  const fin = v => (v != null && isFinite(parseFloat(v))) ? parseFloat(v) : null;
+  let trkNm = null;
+  try {
+    const fp = (typeof _sbOfpLastData !== 'undefined') ? _sbOfpLastData : null;
+    if (fp && fp.destination && isFinite(parseFloat(fp.destination.pos_lat))) {
+      const t = _afkTrackMilesRemaining(ac, fp);
+      const d = _afkDistNm(ac.lat, ac.lng, parseFloat(fp.destination.pos_lat), parseFloat(fp.destination.pos_long));
+      trkNm = isFinite(t) ? t : (isFinite(d) ? d : null);
+    }
+  } catch (_) {}
+  let eta = null;
+  try {
+    const nx = _afkETA.next(ac);
+    if (nx && isFinite(nx.etaSec) && nx.etaSec >= 0 && nx.etaSec <= 86400) eta = { sec: Math.round(nx.etaSec), name: _paNextAlarmLabel(nx).slice(0, 60) };
+  } catch (_) {}
+  return { trkNm: trkNm, alt: fin(ac.alt), eta: eta };
+}
+function _paTelemetryTick(ac) {
+  if (!ac || _paTeleBusy || Date.now() < _paTeleNext || !_paActive()) return;
+  _paTeleBusy = true;
+  _paApi('POST', '/api/telemetry', _paTelemetryPayload(ac))
+    .then(j => { _paTeleNext = Date.now() + (j && j.open > 0 ? _PA_TELE_OPEN_MS : _PA_TELE_IDLE_MS); })
+    .catch(() => { _paTeleNext = Date.now() + _PA_TELE_IDLE_MS; })
+    .finally(() => { _paTeleBusy = false; });
+}
+// The next tick after pairing or Test phone should send at once.
+function _paTelemetrySoon() { _paTeleNext = 0; }
+
 function _paAlarmTrigger(a) {
   if (a.type === 'timer') {
     const ms = a.state && a.state.targetMs;
@@ -24016,6 +24059,7 @@ function _afkTick(data) {
   }
   _afkUpdateBadge();
   _afkUpdateDataPanel(ac);
+  try { _paTelemetryTick(ac); } catch (_) {}
   _afkSyncTripOverlay();
 }
 
@@ -50874,6 +50918,8 @@ function rgSendToFlightPlanner() {
 
             <strong>How it reaches you.</strong> While the SimFly Alerts page is open on the phone, it sounds a loud alarm until you tap Stop (keep the phone&rsquo;s <em>media</em> volume up). When the page is closed or the phone is locked, you get a phone notification instead. Stopping the alarm on one device stops it on your other paired devices.<br/><br/>
 
+            <strong>Live flight readout</strong> (v3.116.0). While live tracking is on, the top of the SimFly Alerts page shows <strong>TRK MILES REM</strong>, <strong>ALERT ETA</strong> with the name of the next alert, and <strong>MSL ALTITUDE</strong> &mdash; the same figures as the data panel. The alert countdown runs every second on the phone and turns amber in the last minute. Figures refresh every 10 seconds while the page is open, also with this tab in the background; the panel greys out after a minute without an update and disappears after 15 minutes.<br/><br/>
+
             <strong>Test before you trust it.</strong> <strong>▶ Test phone</strong> sends a test alert to every paired device and reports how each was reached &mdash; <em>alarm on the open page</em> or <em>notification</em>. If an alarm cannot reach any phone during a flight, a message on screen says so and why; the alarm itself still sounds here as normal.<br/><br/>
 
             <strong>Devices.</strong> You can pair up to 10 devices; each is listed with a <strong>Remove</strong> button. The <strong>Live &rarr; 📱 Mobile Alerts</strong> menu row shows a red badge counting the active alarms set to forward to your phone.<br/><br/>
@@ -50986,8 +51032,21 @@ function rgSendToFlightPlanner() {
 
       <div class="release" data-tag="feature">
         <div class="release-header">
-          <span class="release-version">v3.115.0</span>
+          <span class="release-version">v3.116.0</span>
           <span class="release-date">Dec 26, 2026 &middot; Current</span>
+          <span class="release-tag feature">Feature</span>
+        </div>
+        <div class="release-divider"></div>
+        <ul class="release-notes">
+          <li><strong>Live flight readout on your phone.</strong> With a phone paired and live tracking on, the SimFly Alerts page now shows three readouts at the top: <strong>TRK MILES REM</strong>, <strong>ALERT ETA</strong> with the name of the next alert, and <strong>MSL ALTITUDE</strong>. They are the same figures as the data panel here. The alert countdown ticks every second on the phone, turns amber in the last minute, and the panel greys out if Active Airports stops sending.</li>
+          <li><strong>Works with this tab in the background.</strong> The readout is sent from each live position update rather than a timer, so it keeps coming while you use other windows. It updates every 10 seconds while the phone page is open and checks in once a minute when it isn&rsquo;t, so a page you open mid-flight shows the latest figures straight away.</li>
+        </ul>
+      </div>
+
+      <div class="release" data-tag="feature">
+        <div class="release-header">
+          <span class="release-version">v3.115.0</span>
+          <span class="release-date">Dec 26, 2026</span>
           <span class="release-tag feature">Feature</span>
         </div>
         <div class="release-divider"></div>
@@ -64390,6 +64449,7 @@ function rgSendToFlightPlanner() {
     _paRefreshDevices();
   }
   async function _paTest() {
+    _paTelemetrySoon();
     _paStatus('Sending test…');
     try {
       const j = await _paSend({ headline: 'Test alert from Active Airports', trigger: 'Mobile Alerts test', detail: _paFlightDetail(), test: true });

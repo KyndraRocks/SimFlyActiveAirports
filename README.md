@@ -4,7 +4,7 @@ A single-file flight planning tool for SimFly pilots. Download it, open it in an
 
 This app is a replacement for the [SimFly Active Airports Google Earth map](https://earth.google.com/web/data=Mj0KOwo5CiExN1phTGt0Yl9VclF0YmI4UUFGc0ExRnJuMDN1eGJvcmsSEgoQNTU4N0ZDODY1MzAwMDAwMSABQgIIAEoICJWWvoMBEAE).
 
-**Current version: v3.115.0**
+**Current version: v3.116.0**
 
 ---
 
@@ -545,6 +545,7 @@ Alarms persist to `localStorage` and survive page reloads. **Active geofence rin
 
 - **Loud alarm or notification** — while the page is open it sounds an alarm until you tap Stop (keep your phone's *media* volume up); when it's closed or the phone is locked, you get a phone notification instead.
 - **Per-alarm opt-in** — once a phone is paired, each alarm card has a **Mobile alert** toggle, and a **Phone message** box for your own words, shown in large type on the phone. Every alert also says what triggered it and, with live tracking and a SimBrief plan, your altitude and the distance and time left to your destination.
+- **Live flight readout** (v3.116.0) — with live tracking on, the top of the phone page shows **TRK MILES REM**, **ALERT ETA** with the name of the next alert, and **MSL ALTITUDE**, the same figures as the data panel. The countdown ticks every second and turns amber in the last minute; figures refresh every 10 seconds, even with Active Airports in a background tab.
 - **▶ Test phone** sends a test alert and reports how each device was reached. Up to 10 devices can be paired, each with a Remove button. If an alarm can't reach your phone during a flight, a message on screen says why.
 - **Shareable alert files** — saved alert files hold only your alarms; your phone pairing lives in your browser and in the Master Save File.
 
